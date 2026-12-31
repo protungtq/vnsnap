@@ -140,6 +140,13 @@ pub fn pixelated_copy(base: &RgbaImage) -> RgbaImage {
 }
 
 fn load_font() -> Option<FontArc> {
+    // Font hệ thống để chữ ghi chú trên ảnh đủ dấu tiếng Việt;
+    // font mặc định của egui chỉ là dự phòng cuối.
+    if let Some(bytes) = crate::fonts::load_system_font() {
+        if let Ok(font) = FontArc::try_from_vec(bytes) {
+            return Some(font);
+        }
+    }
     let defs = egui::FontDefinitions::default();
     let data = defs.font_data.get("Ubuntu-Light")?;
     FontArc::try_from_vec(data.font.to_vec()).ok()

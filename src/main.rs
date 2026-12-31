@@ -5,6 +5,7 @@ mod capture;
 mod clipboard;
 mod config;
 mod editor;
+mod fonts;
 mod hotkey;
 mod tray;
 
@@ -30,8 +31,9 @@ fn main() -> eframe::Result<()> {
         // bằng glow/OpenGL ra màn hình đen hoàn toàn.
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
-            .with_title("VSnap")
-            .with_inner_size([520.0, 420.0])
+            .with_title("VSnap — Cài đặt")
+            .with_inner_size([640.0, 580.0])
+            .with_min_inner_size([560.0, 520.0])
             // Hiện cửa sổ khi mở để người dùng biết app đang chạy;
             // đóng cửa sổ sẽ ẩn xuống tray (xử lý trong app.rs).
             .with_visible(true),
@@ -41,6 +43,9 @@ fn main() -> eframe::Result<()> {
         "VSnap",
         options,
         Box::new(|cc| {
+            // Font hệ thống (Segoe UI trên Windows) để đủ dấu tiếng Việt.
+            fonts::install(&cc.egui_ctx);
+            cc.egui_ctx.set_visuals(egui::Visuals::dark());
             // Cửa sổ ẩn/minimize trên Windows có thể không được eframe gọi
             // update(), khiến hotkey/menu tray không được poll. Thread này
             // đánh thức event loop định kỳ để update() luôn chạy.

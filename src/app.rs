@@ -66,6 +66,8 @@ pub struct VSnapApp {
     _tray: Option<Tray>,
     _hotkeys: Option<Hotkeys>,
     init_error: String,
+    hotkey_labels: (String, String, String),
+    hotkey_warnings: Vec<String>,
     quitting: bool,
     commands: Receiver<Command>,
     command_tx: Sender<Command>,
@@ -75,17 +77,39 @@ pub struct VSnapApp {
 impl VSnapApp {
     pub fn new(ctx: egui::Context) -> Self {
         let mut errors = Vec::new();
-        let tray = match tray::build_tray() {
-            Ok(t) => Some(t),
-            Err(e) => {
-                errors.push(format!("Tray: {e}"));
-                None
-            }
-        };
         let hotkeys = match hotkey::register_hotkeys() {
             Ok(h) => Some(h),
             Err(e) => {
-                errors.push(format!("Phím tắt: {e}"));
+                errors.push(format!("Không khởi tạo được phím tắt: {e}"));
+                None
+            }
+        };
+        let hotkey_labels = hotkeys
+            .as_ref()
+            .map(|h| {
+                (
+                    h.region_label.clone(),
+                    h.window_label.clone(),
+                    h.fullscreen_label.clone(),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    "Ctrl+Shift+A".into(),
+                    "Ctrl+Shift+W".into(),
+                    "Ctrl+Shift+F".into(),
+                )
+            });
+        let hotkey_warnings = hotkeys
+            .as_ref()
+            .map(|h| h.warnings.clone())
+            .unwrap_or_default();
+        // Đăng ký phím tắt trước để menu tray hiện đúng phím thực tế
+        // (kể cả khi phải dùng phím dự phòng do trùng).
+        let tray = match tray::build_tray(&hotkey_labels) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                errors.push(format!("Khay hệ thống: {e}"));
                 None
             }
         };
@@ -101,6 +125,8 @@ impl VSnapApp {
             _tray: tray,
             _hotkeys: hotkeys,
             init_error: errors.join("; "),
+            hotkey_labels,
+            hotkey_warnings,
             quitting: false,
             commands,
             command_tx,
@@ -193,7 +219,7 @@ impl VSnapApp {
                     ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
                     ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
                     ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
-                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(520.0, 420.0)));
+                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(640.0, 580.0)));
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
@@ -247,7 +273,7 @@ impl eframe::App for VSnapApp {
                         ui_selecting(ui, frozen, texture, drag_start, selection)
                     }
                     State::Annotating(ann) => ui_annotating(ui, ann),
-                    State::Settings => ui_settings(ui, &mut self.config, &self.init_error),
+                    State::Settings => ui_settings(ui, &mut self.config, &self.init_error, &self.hotkey_labels, &self.hotkey_warnings),
                     State::Toast { message, .. } => {
                         ui.centered_and_justified(|ui| {
                             ui.label(egui::RichText::new(message.clone()).size(15.0));
@@ -356,56 +382,211 @@ fn save_image(config: &Config, img: &RgbaImage) -> Result<std::path::PathBuf, St
     }
 }
 
-fn ui_settings(ui: &mut egui::Ui, config: &mut Config, init_error: &str) -> Option<Action> {
+fn ui_settings(
+    ui: &mut egui::Ui,
+    config: &mut Config,
+    init_error: &str,
+    hotkey_labels: &(String, String, String),
+    hotkey_warnings: &[String],
+) -> Option<Action> {
     let mut action = None;
-    egui::Frame::none().inner_margin(16.0).show(ui, |ui| {
-        ui.heading("VSnap — Cài đặt");
-        ui.add_space(8.0);
-        ui.label("Phím tắt: Ctrl+Shift+A chụp vùng · Ctrl+Shift+W chụp cửa sổ · Ctrl+Shift+F toàn màn hình");
-        ui.add_space(8.0);
+    // Tông navy/cyan khớp thanh công cụ chụp vùng.
+    let bg = Color32::from_rgb(15, 23, 42);
+    let card = Color32::from_rgb(30, 41, 59);
+    let card_stroke = Color32::from_rgb(51, 65, 85);
+    let text = Color32::from_rgb(241, 245, 249);
+    let muted = Color32::from_rgb(148, 163, 184);
+    let cyan = Color32::from_rgb(34, 211, 238);
+
+    let visuals = &mut ui.style_mut().visuals;
+    visuals.override_text_color = Some(text);
+    visuals.widgets.noninteractive.bg_fill = card;
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(51, 65, 85);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, text);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(71, 85, 105);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(8, 145, 178);
+    visuals.selection.bg_fill = Color32::from_rgb(8, 145, 178);
+    visuals.extreme_bg_color = Color32::from_rgb(2, 6, 23);
+    ui.style_mut().spacing.item_spacing = Vec2::new(10.0, 10.0);
+    ui.style_mut().spacing.button_padding = Vec2::new(14.0, 9.0);
+
+    egui::Frame::none().fill(bg).inner_margin(24.0).show(ui, |ui| {
+        // Đầu trang: logo + tên + phiên bản
         ui.horizontal(|ui| {
-            if ui.button("📷 Chụp vùng").clicked() {
-                action = Some(Action::StartCapture(CaptureMode::Region));
-            }
-            if ui.button("🪟 Chụp cửa sổ").clicked() {
-                action = Some(Action::StartCapture(CaptureMode::Window));
-            }
-            if ui.button("🖥 Toàn màn hình").clicked() {
-                action = Some(Action::StartCapture(CaptureMode::Fullscreen));
-            }
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(rect, 11.0, cyan);
+            painter.circle_filled(rect.center(), 9.0, bg);
+            painter.circle_filled(rect.center(), 4.0, cyan);
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new("VSnap")
+                        .size(26.0)
+                        .strong()
+                        .color(text),
+                );
+                ui.label(
+                    egui::RichText::new(concat!(
+                        "Chụp ảnh màn hình  •  phiên bản ",
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .size(13.0)
+                    .color(muted),
+                );
+            });
         });
-        if !init_error.is_empty() {
-            ui.colored_label(Color32::RED, init_error);
+        ui.add_space(18.0);
+
+        // Thẻ chụp nhanh
+        egui::Frame::none()
+            .fill(card)
+            .stroke(Stroke::new(1.0_f32, card_stroke))
+            .rounding(14.0)
+            .inner_margin(16.0)
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Chụp nhanh")
+                        .size(16.0)
+                        .strong()
+                        .color(text),
+                );
+                ui.add_space(4.0);
+                ui.columns(3, |cols| {
+                    let items = [
+                        ("Chụp vùng", &hotkey_labels.0, CaptureMode::Region),
+                        ("Chụp cửa sổ", &hotkey_labels.1, CaptureMode::Window),
+                        (
+                            "Toàn màn hình",
+                            &hotkey_labels.2,
+                            CaptureMode::Fullscreen,
+                        ),
+                    ];
+                    for (col, (name, key, mode)) in cols.iter_mut().zip(items) {
+                        col.vertical_centered(|ui| {
+                            let btn = egui::Button::new(
+                                egui::RichText::new(name).size(15.0).strong().color(text),
+                            )
+                            .fill(Color32::from_rgb(8, 145, 178))
+                            .rounding(10.0)
+                            .min_size(Vec2::new(ui.available_width(), 42.0));
+                            if ui.add(btn).clicked() {
+                                action = Some(Action::StartCapture(mode));
+                            }
+                            ui.add_space(2.0);
+                            ui.label(egui::RichText::new(key).size(12.5).color(muted));
+                        });
+                    }
+                });
+            });
+
+        if !init_error.is_empty() || !hotkey_warnings.is_empty() {
+            ui.add_space(12.0);
+            egui::Frame::none()
+                .fill(Color32::from_rgb(69, 26, 3))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(217, 119, 6)))
+                .rounding(12.0)
+                .inner_margin(14.0)
+                .show(ui, |ui| {
+                    if !init_error.is_empty() {
+                        ui.label(
+                            egui::RichText::new(init_error)
+                                .size(13.5)
+                                .color(Color32::from_rgb(254, 215, 170)),
+                        );
+                    }
+                    for warning in hotkey_warnings {
+                        ui.label(
+                            egui::RichText::new(warning)
+                                .size(13.5)
+                                .color(Color32::from_rgb(254, 215, 170)),
+                        );
+                    }
+                });
         }
-        ui.add_space(10.0);
-        ui.label("Thư mục lưu ảnh");
-        ui.text_edit_singleline(&mut config.save_dir);
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label("Định dạng:");
-            ui.radio_value(&mut config.format_jpg, false, "PNG");
-            ui.radio_value(&mut config.format_jpg, true, "JPG");
-        });
-        if config.format_jpg {
-            ui.add(egui::Slider::new(&mut config.jpg_quality, 40..=100).text("Chất lượng JPG"));
-        }
-        ui.add_space(8.0);
-        ui.label("VSnap đang chạy ở khay hệ thống (góc phải thanh taskbar). Đóng cửa sổ này app vẫn chạy ngầm; muốn tắt hẳn bấm chuột phải icon VSnap ở tray > Thoát VSnap.");
-        ui.label("Upload ImgBB/Freeimage/Postimages + Lịch sử: bản v0.2.");
+
+        ui.add_space(12.0);
+        // Thẻ lưu ảnh
+        egui::Frame::none()
+            .fill(card)
+            .stroke(Stroke::new(1.0_f32, card_stroke))
+            .rounding(14.0)
+            .inner_margin(16.0)
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Lưu ảnh")
+                        .size(16.0)
+                        .strong()
+                        .color(text),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("Thư mục lưu ảnh")
+                        .size(13.5)
+                        .color(muted),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut config.save_dir)
+                        .desired_width(f32::INFINITY)
+                        .margin(Vec2::new(10.0, 8.0)),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Định dạng:").color(muted));
+                    ui.radio_value(&mut config.format_jpg, false, "PNG");
+                    ui.radio_value(&mut config.format_jpg, true, "JPG");
+                    if config.format_jpg {
+                        ui.add(
+                            egui::Slider::new(&mut config.jpg_quality, 40..=100)
+                                .text("Chất lượng JPG"),
+                        );
+                    }
+                });
+            });
+
         ui.add_space(14.0);
+        ui.label(
+            egui::RichText::new(
+                "VSnap chạy ngầm ở khay hệ thống (góc phải thanh taskbar). Đóng cửa sổ này ứng dụng vẫn chạy; muốn tắt hẳn, bấm chuột phải biểu tượng VSnap ở khay hệ thống rồi chọn Thoát VSnap.",
+            )
+            .size(13.0)
+            .color(muted),
+        );
+        ui.label(
+            egui::RichText::new(
+                "Tải ảnh lên ImgBB / Freeimage / Postimages và lịch sử tải lên sẽ có ở bản v0.2.",
+            )
+            .size(13.0)
+            .color(muted),
+        );
+        ui.add_space(16.0);
         ui.horizontal(|ui| {
-            if ui.button("Lưu cài đặt").clicked() {
+            let save = egui::Button::new(
+                egui::RichText::new("Lưu cài đặt")
+                    .size(15.0)
+                    .strong()
+                    .color(Color32::WHITE),
+            )
+            .fill(Color32::from_rgb(8, 145, 178))
+            .rounding(10.0)
+            .min_size(Vec2::new(150.0, 42.0));
+            if ui.add(save).clicked() {
                 let _ = config.save();
                 action = Some(Action::CloseSettings);
             }
-            if ui.button("Đóng").clicked() {
+            let close = egui::Button::new(
+                egui::RichText::new("Đóng").size(15.0).color(text),
+            )
+            .fill(Color32::from_rgb(51, 65, 85))
+            .rounding(10.0)
+            .min_size(Vec2::new(110.0, 42.0));
+            if ui.add(close).clicked() {
                 action = Some(Action::CloseSettings);
             }
         });
     });
     action
 }
-
 
 const NAVY: Color32 = Color32::from_rgb(15, 23, 42);
 const CYAN: Color32 = Color32::from_rgb(34, 211, 238);
