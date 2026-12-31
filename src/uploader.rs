@@ -71,8 +71,15 @@ fn form_body(fields: &[(&str, &str)]) -> String {
 /// POST form urlencoded, trả (status, body). Lỗi mạng đã gỡ API key khỏi
 /// thông điệp để không lộ key vào log/thông báo.
 fn post_form(url: &str, fields: &[(&str, &str)], key: &str) -> Result<(u16, String), String> {
+    // ureq bật feature native-tls KHÔNG tự gắn TLS backend: phải tự tạo
+    // TlsConnector (Windows dùng Schannel) và truyền vào AgentBuilder,
+    // thiếu bước này mọi request HTTPS lỗi "Unknown Scheme: cannot make
+    // HTTPS request because no TLS backend is configured".
+    let connector = native_tls::TlsConnector::new()
+        .map_err(|e| format!("Không khởi tạo được TLS để upload: {e}"))?;
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(60))
+        .tls_connector(std::sync::Arc::new(connector))
         .build();
     match agent
         .post(url)
