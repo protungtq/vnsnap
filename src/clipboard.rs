@@ -10,3 +10,8 @@ pub fn copy_image(img: &RgbaImage) -> Result<(), String> {
     };
     clipboard.set_image(data).map_err(|e| e.to_string())
 }
+
+pub fn copy_text(text: &str) -> Result<(), String> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    clipboard.set_text(text.to_owned()).map_err(|e| e.to_string())
+}

@@ -3,7 +3,7 @@
 Ứng dụng chụp ảnh màn hình Windows 10/11 siêu nhẹ viết bằng Rust, chạy ngầm ở System Tray.
 Copyright TungTQ — https://so1.asia — Giấy phép MIT.
 
-## v0.1 — lõi chụp / sửa / copy / lưu
+## Tính năng
 
 - `Ctrl+Shift+A` chụp vùng kéo chọn: đóng băng màn hình, kính lúp, tọa độ X/Y, kích thước W×H.
 - `Ctrl+Shift+W` chụp cửa sổ đang active.
@@ -14,11 +14,17 @@ Copyright TungTQ — https://so1.asia — Giấy phép MIT.
 - `Ctrl+C` copy ảnh đã gộp annotation vào clipboard.
 - `Ctrl+S` lưu `VSnap_YYYYMMDD_HHMMSS.png` (hoặc `.jpg`) vào thư mục cấu hình
   (mặc định `Pictures/VSnap`).
-- Menu tray: chụp vùng/cửa sổ/toàn màn hình, Cài đặt (thư mục lưu, PNG/JPG, chất lượng JPG), Thoát.
-- Cấu hình lưu ở `%APPDATA%/VSnap/config.json`.
+- `Ctrl+U` hoặc nút Upload: tải ảnh đã gộp annotation lên ImgBB / Freeimage /
+  Postimages (chọn host mặc định trong Cài đặt), xong link tự copy vào clipboard.
+- Menu tray: chụp vùng/cửa sổ/toàn màn hình, Cài đặt, Thoát.
+- Cài đặt: thư mục lưu, PNG/JPG + chất lượng JPG, host upload mặc định,
+  API key ImgBB/Freeimage/Postimages (ô nhập ẩn ký tự, có nút hiện key),
+  lịch sử upload (copy link / mở / xóa từng mục hoặc xóa hết).
+- Cấu hình lưu ở `%APPDATA%/VSnap/config.json`, lịch sử ở
+  `%APPDATA%/VSnap/history.json`. API key chỉ lưu trên máy của bạn,
+  chỉ gửi tới host tương ứng khi upload.
 
-Chưa có trong v0.1 (dự kiến v0.2): upload ImgBB/Freeimage/Postimages, lịch sử upload,
-tùy chỉnh phím tắt. Linux/macOS: v0.3.
+Chưa có: tùy chỉnh phím tắt. Linux/macOS: v0.3.
 
 ## Build
 

@@ -8,6 +8,7 @@ mod editor;
 mod fonts;
 mod hotkey;
 mod tray;
+mod uploader;
 
 use std::io::Write;
 
@@ -32,7 +33,7 @@ fn main() -> eframe::Result<()> {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_title("VSnap — Cài đặt")
-            .with_inner_size([640.0, 580.0])
+            .with_inner_size([680.0, 720.0])
             .with_min_inner_size([560.0, 520.0])
             // Hiện cửa sổ khi mở để người dùng biết app đang chạy;
             // đóng cửa sổ sẽ ẩn xuống tray (xử lý trong app.rs).

@@ -4,6 +4,7 @@ use crate::config::Config;
 use crate::editor::{self, Annotation, Tool, COLORS};
 use crate::hotkey::{self, Hotkeys};
 use crate::tray::{self, Tray};
+use crate::uploader::{self, HistoryEntry, Host, UploadResult};
 use egui::{Color32, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2, ViewportCommand};
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use image::RgbaImage;
@@ -58,6 +59,7 @@ struct Annotate {
 enum Command {
     Captured(CaptureMode, Result<RgbaImage, String>),
     ShowSettings,
+    Uploaded(Host, Result<UploadResult, String>),
 }
 
 pub struct VSnapApp {
@@ -72,6 +74,9 @@ pub struct VSnapApp {
     commands: Receiver<Command>,
     command_tx: Sender<Command>,
     ctx: egui::Context,
+    history: Vec<HistoryEntry>,
+    show_keys: bool,
+    settings_status: String,
 }
 
 impl VSnapApp {
@@ -131,6 +136,9 @@ impl VSnapApp {
             commands,
             command_tx,
             ctx,
+            history: uploader::load_history(),
+            show_keys: false,
+            settings_status: String::new(),
         }
     }
 
@@ -194,12 +202,12 @@ impl VSnapApp {
     fn toast(&mut self, ctx: &egui::Context, message: String) {
         self.state = State::Toast {
             message,
-            until: Instant::now() + Duration::from_millis(2600),
+            until: Instant::now() + Duration::from_millis(4200),
         };
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
         ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(380.0, 64.0)));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(540.0, 92.0)));
         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(24.0, 24.0)));
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
     }
@@ -214,12 +222,35 @@ impl VSnapApp {
         while let Ok(cmd) = self.commands.try_recv() {
             match cmd {
                 Command::Captured(mode, result) => self.do_capture(ctx, mode, result),
+                Command::Uploaded(host, result) => match result {
+                    Ok(uploaded) => {
+                        uploader::push_history(&mut self.history, host, &uploaded);
+                        let copied = clipboard::copy_text(&uploaded.url).is_ok();
+                        crate::log_line(&format!("upload {} ok", host.label()));
+                        self.toast(
+                            ctx,
+                            if copied {
+                                format!("Đã upload lên {}, link đã copy:\n{}", host.label(), uploaded.url)
+                            } else {
+                                format!("Đã upload lên {}:\n{}", host.label(), uploaded.url)
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        crate::log_line(&format!("upload {} error: {e}", host.label()));
+                        if let State::Annotating(ann) = &mut self.state {
+                            ann.status = format!("Upload lỗi: {e}");
+                        } else {
+                            self.toast(ctx, format!("Upload lỗi: {e}"));
+                        }
+                    }
+                },
                 Command::ShowSettings => {
                     self.state = State::Settings;
                     ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
                     ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
                     ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
-                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(640.0, 580.0)));
+                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(680.0, 720.0)));
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
@@ -273,7 +304,7 @@ impl eframe::App for VSnapApp {
                         ui_selecting(ui, frozen, texture, drag_start, selection)
                     }
                     State::Annotating(ann) => ui_annotating(ui, ann),
-                    State::Settings => ui_settings(ui, &mut self.config, &self.init_error, &self.hotkey_labels, &self.hotkey_warnings),
+                    State::Settings => ui_settings(ui, &mut self.config, &mut self.history, &mut self.show_keys, &mut self.settings_status, &self.init_error, &self.hotkey_labels, &self.hotkey_warnings),
                     State::Toast { message, .. } => {
                         ui.centered_and_justified(|ui| {
                             ui.label(egui::RichText::new(message.clone()).size(15.0));
@@ -302,6 +333,7 @@ enum Action {
     ConfirmSelection(Rect),
     Copy,
     Save,
+    Upload,
     CloseSettings,
 }
 
@@ -351,6 +383,34 @@ impl VSnapApp {
                     }
                 }
             }
+            Action::Upload => {
+                let host = Host::from_str(&self.config.upload_host);
+                let key = self.config.key_for(host).trim().to_owned();
+                if let State::Annotating(ann) = &mut self.state {
+                    if key.is_empty() {
+                        ann.status = format!(
+                            "Chưa gắn API key {} — mở Cài đặt (chuột phải icon VSnap ở khay hệ thống) → mục Upload để nhập key",
+                            host.label()
+                        );
+                    } else {
+                        ann.status = format!("Đang upload lên {}...", host.label());
+                        let rendered = editor::render(&ann.base, &ann.annotations);
+                        let tx = self.command_tx.clone();
+                        let ctx2 = self.ctx.clone();
+                        std::thread::spawn(move || {
+                            let result = encode_png(&rendered).and_then(|png| {
+                                let name = format!(
+                                    "VSnap_{}",
+                                    chrono::Local::now().format("%Y%m%d_%H%M%S")
+                                );
+                                uploader::upload(host, &key, &png, &name)
+                            });
+                            let _ = tx.send(Command::Uploaded(host, result));
+                            ctx2.request_repaint();
+                        });
+                    }
+                }
+            }
             Action::Save => {
                 if let State::Annotating(ann) = &self.state {
                     let rendered = editor::render(&ann.base, &ann.annotations);
@@ -362,6 +422,20 @@ impl VSnapApp {
             }
         }
     }
+}
+
+fn encode_png(img: &RgbaImage) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder as _;
+    let mut buf = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut buf)
+        .write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(buf)
 }
 
 fn save_image(config: &Config, img: &RgbaImage) -> Result<std::path::PathBuf, String> {
@@ -385,6 +459,9 @@ fn save_image(config: &Config, img: &RgbaImage) -> Result<std::path::PathBuf, St
 fn ui_settings(
     ui: &mut egui::Ui,
     config: &mut Config,
+    history: &mut Vec<HistoryEntry>,
+    show_keys: &mut bool,
+    settings_status: &mut String,
     init_error: &str,
     hotkey_labels: &(String, String, String),
     hotkey_warnings: &[String],
@@ -410,6 +487,9 @@ fn ui_settings(
     ui.style_mut().spacing.item_spacing = Vec2::new(10.0, 10.0);
     ui.style_mut().spacing.button_padding = Vec2::new(14.0, 9.0);
 
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
     egui::Frame::none().fill(bg).inner_margin(24.0).show(ui, |ui| {
         // Đầu trang: logo + tên + phiên bản
         ui.horizontal(|ui| {
@@ -544,17 +624,136 @@ fn ui_settings(
                 });
             });
 
+
+        ui.add_space(12.0);
+        // Thẻ upload + API key
+        egui::Frame::none()
+            .fill(card)
+            .stroke(Stroke::new(1.0_f32, card_stroke))
+            .rounding(14.0)
+            .inner_margin(16.0)
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Upload ảnh (Ctrl+U)")
+                        .size(16.0)
+                        .strong()
+                        .color(text),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Gắn API key của host bạn dùng, chụp xong bấm Ctrl+U hoặc nút Upload là ảnh được tải lên, link tự copy vào clipboard. Key chỉ lưu trong config.json trên máy này.",
+                    )
+                    .size(13.0)
+                    .color(muted),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Host mặc định:").color(muted));
+                    for host in Host::ALL {
+                        let selected = Host::from_str(&config.upload_host) == host;
+                        if ui.radio(selected, host.label()).clicked() {
+                            config.upload_host = host.as_str().to_owned();
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                let fields: [(&str, &mut String, &str); 3] = [
+                    ("API key ImgBB", &mut config.imgbb_key, "Lấy tại imgbb.com → About → API"),
+                    ("API key Freeimage", &mut config.freeimage_key, "Lấy tại freeimage.host → API"),
+                    ("API key Postimages", &mut config.postimages_key, "Lấy trong trang hồ sơ postimages.org"),
+                ];
+                for (label, value, hint) in fields {
+                    ui.label(egui::RichText::new(label).size(13.5).color(muted));
+                    ui.add(
+                        egui::TextEdit::singleline(value)
+                            .password(!*show_keys)
+                            .hint_text(hint)
+                            .desired_width(f32::INFINITY)
+                            .margin(Vec2::new(10.0, 8.0)),
+                    );
+                    ui.add_space(4.0);
+                }
+                ui.checkbox(show_keys, "Hiện API key");
+            });
+
+        ui.add_space(12.0);
+        // Thẻ lịch sử upload
+        egui::Frame::none()
+            .fill(card)
+            .stroke(Stroke::new(1.0_f32, card_stroke))
+            .rounding(14.0)
+            .inner_margin(16.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Lịch sử upload")
+                            .size(16.0)
+                            .strong()
+                            .color(text),
+                    );
+                    if !history.is_empty() && ui.small_button("Xóa hết").clicked() {
+                        history.clear();
+                        uploader::save_history(history);
+                        *settings_status = "Đã xóa lịch sử upload".into();
+                    }
+                });
+                ui.add_space(6.0);
+                if history.is_empty() {
+                    ui.label(
+                        egui::RichText::new("Chưa upload ảnh nào. Chụp ảnh rồi bấm Ctrl+U để tải lên host đã chọn.")
+                            .size(13.0)
+                            .color(muted),
+                    );
+                } else {
+                    let mut delete_idx: Option<usize> = None;
+                    for (i, entry) in history.iter().take(20).enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{} · {}", entry.time, entry.host))
+                                    .size(12.5)
+                                    .color(muted),
+                            );
+                            if ui.small_button("Copy link").clicked() {
+                                match clipboard::copy_text(&entry.url) {
+                                    Ok(()) => *settings_status = format!("Đã copy link: {}", entry.url),
+                                    Err(e) => *settings_status = format!("Copy lỗi: {e}"),
+                                }
+                            }
+                            if ui.small_button("Mở").clicked() {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(&entry.url));
+                            }
+                            if ui.small_button("Xóa").clicked() {
+                                delete_idx = Some(i);
+                            }
+                        });
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&entry.url).size(12.5).color(cyan),
+                            )
+                            .truncate(),
+                        );
+                        ui.add_space(4.0);
+                    }
+                    if let Some(i) = delete_idx {
+                        history.remove(i);
+                        uploader::save_history(history);
+                    }
+                }
+                if !settings_status.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(settings_status.as_str())
+                            .size(13.0)
+                            .color(Color32::from_rgb(74, 222, 128)),
+                    );
+                }
+            });
+
         ui.add_space(14.0);
         ui.label(
             egui::RichText::new(
                 "VSnap chạy ngầm ở khay hệ thống (góc phải thanh taskbar). Đóng cửa sổ này ứng dụng vẫn chạy; muốn tắt hẳn, bấm chuột phải biểu tượng VSnap ở khay hệ thống rồi chọn Thoát VSnap.",
-            )
-            .size(13.0)
-            .color(muted),
-        );
-        ui.label(
-            egui::RichText::new(
-                "Tải ảnh lên ImgBB / Freeimage / Postimages và lịch sử tải lên sẽ có ở bản v0.2.",
             )
             .size(13.0)
             .color(muted),
@@ -571,8 +770,10 @@ fn ui_settings(
             .rounding(10.0)
             .min_size(Vec2::new(150.0, 42.0));
             if ui.add(save).clicked() {
-                let _ = config.save();
-                action = Some(Action::CloseSettings);
+                match config.save() {
+                    Ok(()) => action = Some(Action::CloseSettings),
+                    Err(e) => *settings_status = format!("Lưu cài đặt lỗi: {e}"),
+                }
             }
             let close = egui::Button::new(
                 egui::RichText::new("Đóng").size(15.0).color(text),
@@ -585,6 +786,7 @@ fn ui_settings(
             }
         });
     });
+        });
     action
 }
 
@@ -866,7 +1068,7 @@ fn ui_annotating(ui: &mut egui::Ui, ann: &mut Annotate) -> Option<Action> {
             return Some(Action::Copy);
         }
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::U)) {
-            ann.status = "Upload ImgBB/Freeimage/Postimages: bản v0.2 (chưa cấu hình API key)".into();
+            return Some(Action::Upload);
         }
         if save {
             return Some(Action::Save);
@@ -1122,7 +1324,7 @@ fn ui_annotating(ui: &mut egui::Ui, ann: &mut Annotate) -> Option<Action> {
                                     match glyph {
                                         Glyph::Copy => action = Some(Action::Copy),
                                         Glyph::Save => action = Some(Action::Save),
-                                        _ => ann.status = "Upload ImgBB/Freeimage/Postimages: bản v0.2 (chưa cấu hình API key)".into(),
+                                        _ => action = Some(Action::Upload),
                                     }
                                 }
                                 ui.label(egui::RichText::new(label).size(12.0).color(Color32::WHITE));
