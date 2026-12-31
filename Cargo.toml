@@ -1,6 +1,6 @@
 [package]
 name = "vsnap"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "VSnap - chụp ảnh màn hình Windows siêu nhẹ, chạy ngầm ở System Tray"
 license = "MIT"

@@ -406,6 +406,157 @@ fn ui_settings(ui: &mut egui::Ui, config: &mut Config, init_error: &str) -> Opti
     action
 }
 
+
+const NAVY: Color32 = Color32::from_rgb(15, 23, 42);
+const CYAN: Color32 = Color32::from_rgb(34, 211, 238);
+
+/// Thanh pill đen trên cùng như ảnh mẫu: logo + hướng dẫn phím.
+fn draw_top_bar(painter: &egui::Painter, screen: Rect) {
+    let text = "VSnap   |   Kéo để chọn vùng  •  Esc để hủy  •  Enter để chụp  •  Ctrl+C để copy";
+    let font = egui::FontId::proportional(14.0);
+    let galley = painter.layout_no_wrap(text.to_owned(), font, Color32::WHITE);
+    let w = galley.size().x + 44.0;
+    let rect = Rect::from_center_size(
+        Pos2::new(screen.center().x, screen.min.y + 30.0),
+        Vec2::new(w, 36.0),
+    );
+    painter.rect_filled(rect, 9.0, Color32::from_rgba_unmultiplied(10, 14, 24, 235));
+    painter.rect_stroke(rect, 9.0, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255,255,255,40)));
+    // logo: ô vuông cyan bo góc + chấm trắng
+    let logo = Rect::from_center_size(Pos2::new(rect.min.x + 22.0, rect.center().y), Vec2::splat(18.0));
+    painter.rect_filled(logo, 5.0, CYAN);
+    painter.circle_filled(logo.center(), 4.0, NAVY);
+    painter.galley(Pos2::new(rect.min.x + 38.0, rect.center().y - galley.size().y / 2.0), galley, Color32::WHITE);
+}
+
+/// Khung chọn: nét đứt cyan, tay nắm 8 điểm, nhãn kích thước pill đen phía trên-trái.
+fn draw_selection_frame(painter: &egui::Painter, rect: Rect, label: &str) {
+    let dash = 7.0;
+    let gap = 5.0;
+    let stroke = Stroke::new(1.6_f32, CYAN);
+    let mut x = rect.min.x;
+    while x < rect.max.x {
+        let x2 = (x + dash).min(rect.max.x);
+        painter.line_segment([Pos2::new(x, rect.min.y), Pos2::new(x2, rect.min.y)], stroke);
+        painter.line_segment([Pos2::new(x, rect.max.y), Pos2::new(x2, rect.max.y)], stroke);
+        x += dash + gap;
+    }
+    let mut y = rect.min.y;
+    while y < rect.max.y {
+        let y2 = (y + dash).min(rect.max.y);
+        painter.line_segment([Pos2::new(rect.min.x, y), Pos2::new(rect.min.x, y2)], stroke);
+        painter.line_segment([Pos2::new(rect.max.x, y), Pos2::new(rect.max.x, y2)], stroke);
+        y += dash + gap;
+    }
+    let handles = [
+        rect.min, Pos2::new(rect.center().x, rect.min.y), Pos2::new(rect.max.x, rect.min.y),
+        Pos2::new(rect.min.x, rect.center().y), Pos2::new(rect.max.x, rect.center().y),
+        Pos2::new(rect.min.x, rect.max.y), Pos2::new(rect.center().x, rect.max.y), rect.max,
+    ];
+    for h in handles {
+        let r = Rect::from_center_size(h, Vec2::splat(9.0));
+        painter.rect_filled(r, 2.0, CYAN);
+        painter.rect_stroke(r, 2.0, Stroke::new(1.0_f32, Color32::WHITE));
+    }
+    if !label.is_empty() {
+        let font = egui::FontId::proportional(13.0);
+        let galley = painter.layout_no_wrap(label.to_owned(), font, Color32::WHITE);
+        let pill = Rect::from_min_size(
+            Pos2::new(rect.min.x, rect.min.y - galley.size().y - 16.0),
+            Vec2::new(galley.size().x + 18.0, galley.size().y + 10.0),
+        );
+        painter.rect_filled(pill, 6.0, Color32::from_rgba_unmultiplied(10, 14, 24, 235));
+        painter.galley(pill.min + Vec2::new(9.0, 5.0), galley, Color32::WHITE);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Glyph { Tool(Tool), Undo, Redo, Copy, Save, Upload, Cancel }
+
+/// Nút icon vẽ bằng hình học (không phụ thuộc emoji/font), nền sáng khi chọn/hover.
+fn icon_button(ui: &mut egui::Ui, glyph: Glyph, selected: bool, tip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
+    let painter = ui.painter_at(rect);
+    if selected {
+        painter.rect_filled(rect, 8.0, Color32::from_rgba_unmultiplied(34, 211, 238, 55));
+        painter.rect_stroke(rect, 8.0, Stroke::new(1.0_f32, CYAN));
+    } else if resp.hovered() {
+        painter.rect_filled(rect, 8.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+    }
+    let c = rect.center();
+    let col = if selected { CYAN } else { Color32::from_gray(226) };
+    let st = Stroke::new(1.8_f32, col);
+    let p = |dx: f32, dy: f32| Pos2::new(c.x + dx, c.y + dy);
+    match glyph {
+        Glyph::Tool(Tool::Move) => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![p(-6.0,-9.0), p(8.0,3.0), p(1.0,4.0), p(5.0,10.0), p(1.5,11.5), p(-2.0,5.0), p(-6.0,9.0)],
+                Color32::TRANSPARENT, st));
+        }
+        Glyph::Tool(Tool::Arrow) => {
+            painter.line_segment([p(-8.0,8.0), p(7.0,-7.0)], st);
+            painter.line_segment([p(7.0,-7.0), p(0.0,-7.0)], st);
+            painter.line_segment([p(7.0,-7.0), p(7.0,0.0)], st);
+        }
+        Glyph::Tool(Tool::Rect) => { painter.rect_stroke(Rect::from_center_size(c, Vec2::new(18.0,14.0)), 1.0, st); }
+        Glyph::Tool(Tool::Ellipse) => { painter.add(egui::Shape::ellipse_stroke(c, Vec2::new(10.0,8.0), st)); }
+        Glyph::Tool(Tool::Pen) => {
+            painter.add(egui::Shape::line(vec![p(-9.0,6.0), p(-4.0,-4.0), p(1.0,4.0), p(6.0,-6.0), p(9.0,2.0)], st));
+        }
+        Glyph::Tool(Tool::Highlighter) => {
+            painter.line_segment([p(-3.0,9.0), p(6.0,-6.0)], Stroke::new(5.0_f32, Color32::from_rgba_unmultiplied(250,204,21,200)));
+            painter.line_segment([p(6.0,-6.0), p(9.0,-9.0)], st);
+        }
+        Glyph::Tool(Tool::Counter) => {
+            painter.circle_stroke(c, 10.0, st);
+            painter.text(c, egui::Align2::CENTER_CENTER, "1", egui::FontId::proportional(13.0), col);
+        }
+        Glyph::Tool(Tool::Text) => {
+            painter.text(c, egui::Align2::CENTER_CENTER, "T", egui::FontId::proportional(20.0), col);
+        }
+        Glyph::Tool(Tool::Blur) => {
+            for i in -1..=1 { for j in -1..=1 {
+                let r = Rect::from_center_size(p(i as f32*7.0, j as f32*7.0), Vec2::splat(5.0));
+                painter.rect_filled(r, 1.0, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), if (i+j)%2==0 {230} else {110}));
+            }}
+        }
+        Glyph::Undo | Glyph::Redo => {
+            let dir = if glyph == Glyph::Undo { -1.0 } else { 1.0 };
+            let pts: Vec<Pos2> = (0..=12).map(|i| {
+                let t = i as f32 / 12.0 * std::f32::consts::PI * 1.2;
+                p(dir * 9.0 * t.cos(), -9.0 * t.sin() + 3.0)
+            }).collect();
+            painter.add(egui::Shape::line(pts, st));
+            let tip = p(dir * 9.0, -6.0);
+            painter.line_segment([tip, tip + Vec2::new(-dir*6.0, 1.0)], st);
+            painter.line_segment([tip, tip + Vec2::new(-dir*1.0, 6.0)], st);
+        }
+        Glyph::Copy => {
+            painter.rect_stroke(Rect::from_min_size(p(-3.0,-9.0), Vec2::splat(14.0)), 2.0, st);
+            painter.rect_filled(Rect::from_min_size(p(-9.0,-3.0), Vec2::splat(14.0)), 2.0, NAVY);
+            painter.rect_stroke(Rect::from_min_size(p(-9.0,-3.0), Vec2::splat(14.0)), 2.0, st);
+        }
+        Glyph::Save => {
+            painter.rect_stroke(Rect::from_center_size(c, Vec2::splat(19.0)), 2.0, st);
+            painter.rect_stroke(Rect::from_min_size(p(-5.0,-9.5), Vec2::new(10.0,7.0)), 1.0, st);
+            painter.rect_stroke(Rect::from_min_size(p(-6.0,1.0), Vec2::new(12.0,8.5)), 1.0, st);
+        }
+        Glyph::Upload => {
+            painter.circle_stroke(p(-5.0,4.0), 6.0, st);
+            painter.circle_stroke(p(4.0,2.0), 7.5, st);
+            painter.line_segment([p(-11.0,10.0), p(11.0,10.0)], st);
+            painter.line_segment([p(0.0,6.0), p(0.0,-8.0)], st);
+            painter.line_segment([p(0.0,-8.0), p(-4.5,-3.5)], st);
+            painter.line_segment([p(0.0,-8.0), p(4.5,-3.5)], st);
+        }
+        Glyph::Cancel => {
+            painter.line_segment([p(-7.0,-7.0), p(7.0,7.0)], st);
+            painter.line_segment([p(7.0,-7.0), p(-7.0,7.0)], st);
+        }
+    }
+    resp.on_hover_text(tip.to_owned())
+}
+
 fn ui_selecting(
     ui: &mut egui::Ui,
     frozen: &RgbaImage,
@@ -417,7 +568,7 @@ fn ui_selecting(
     let response = ui.allocate_rect(screen, Sense::drag());
     let painter = ui.painter_at(screen);
     painter.image(texture.id(), screen, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-    painter.rect_filled(screen, 0.0, Color32::from_black_alpha(90));
+    painter.rect_filled(screen, 0.0, Color32::from_black_alpha(80));
 
     if response.drag_started() {
         if let Some(pos) = response.interact_pointer_pos() {
@@ -439,16 +590,9 @@ fn ui_selecting(
             Pos2::new((rect.max.x - screen.min.x) / screen.width(), (rect.max.y - screen.min.y) / screen.height()),
         );
         painter.image(texture.id(), rect, uv, Color32::WHITE);
-        painter.rect_stroke(rect, 0.0, Stroke::new(2.0_f32, Color32::from_rgb(59, 130, 246)));
         let rx = frozen.width() as f32 / screen.width();
-        let label = format!("{} x {}", (rect.width() * rx) as u32, (rect.height() * rx) as u32);
-        painter.text(
-            rect.min + Vec2::new(4.0, -22.0),
-            egui::Align2::LEFT_BOTTOM,
-            label,
-            egui::FontId::proportional(15.0),
-            Color32::WHITE,
-        );
+        let label = format!("Selection: {} \u{00d7} {} px", (rect.width() * rx) as u32, (rect.height() * rx) as u32);
+        draw_selection_frame(&painter, rect, &label);
         if response.drag_stopped() && rect.width() > 8.0 && rect.height() > 8.0 {
             action = Some(Action::ConfirmSelection(rect));
         }
@@ -487,13 +631,7 @@ fn ui_selecting(
         );
     }
 
-    painter.text(
-        screen.center_top() + Vec2::new(0.0, 18.0),
-        egui::Align2::CENTER_TOP,
-        "Kéo để chọn vùng chụp — Esc để hủy",
-        egui::FontId::proportional(16.0),
-        Color32::WHITE,
-    );
+    draw_top_bar(&painter, screen);
     if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
         action = Some(Action::Cancel);
     }
@@ -543,8 +681,11 @@ fn ui_annotating(ui: &mut egui::Ui, ann: &mut Annotate) -> Option<Action> {
                 ann.annotations.push(a);
             }
         }
-        if copy {
+        if copy || ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
             return Some(Action::Copy);
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::U)) {
+            ann.status = "Upload ImgBB/Freeimage/Postimages: bản v0.2 (chưa cấu hình API key)".into();
         }
         if save {
             return Some(Action::Save);
@@ -552,7 +693,7 @@ fn ui_annotating(ui: &mut egui::Ui, ann: &mut Annotate) -> Option<Action> {
     }
 
     // Vùng hiển thị ảnh
-    let toolbar_h = 46.0;
+    let toolbar_h = 92.0;
     let image_rect = if let Some(rect) = ann.overlay_rect {
         rect
     } else {
@@ -567,12 +708,18 @@ fn ui_annotating(ui: &mut egui::Ui, ann: &mut Annotate) -> Option<Action> {
     let painter = ui.painter_at(screen);
     if let Some((_, frozen_tex)) = &ann.frozen {
         painter.image(frozen_tex.id(), screen, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-        painter.rect_filled(screen, 0.0, Color32::from_black_alpha(110));
+        painter.rect_filled(screen, 0.0, Color32::from_black_alpha(80));
     } else {
         painter.rect_filled(screen, 0.0, Color32::from_gray(32));
     }
     painter.image(ann.texture.id(), image_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-    painter.rect_stroke(image_rect, 0.0, Stroke::new(1.5_f32, Color32::from_rgb(59, 130, 246)));
+    if ann.overlay_rect.is_some() {
+        let label = format!("Selection: {} \u{00d7} {} px", ann.base.width(), ann.base.height());
+        draw_selection_frame(&painter, image_rect, &label);
+        draw_top_bar(&painter, screen);
+    } else {
+        painter.rect_stroke(image_rect, 0.0, Stroke::new(1.5_f32, CYAN));
+    }
 
     for a in ann.annotations.iter().chain(ann.draft.iter()) {
         draw_annotation(&painter, a, image_rect, &ann.base, &ann.pixel_texture);
@@ -691,77 +838,126 @@ fn ui_annotating(ui: &mut egui::Ui, ann: &mut Annotate) -> Option<Action> {
         }
     }
 
-    // Thanh công cụ nổi
-    let toolbar_pos = if ann.overlay_rect.is_some() {
-        let below = Pos2::new(image_rect.min.x, image_rect.max.y + 10.0);
-        if below.y + toolbar_h > screen.max.y {
-            Pos2::new(image_rect.min.x, image_rect.min.y - toolbar_h - 10.0)
-        } else {
-            below
-        }
-    } else {
-        Pos2::new(screen.min.x + 8.0, screen.max.y - toolbar_h + 4.0)
-    };
+    // Thanh công cụ navy bo góc ở dưới như ảnh mẫu
+    let toolbar_w = 880.0_f32.min(screen.width() - 16.0);
+    let center_x = if ann.overlay_rect.is_some() { image_rect.center().x } else { screen.center().x };
+    let mut tx = (center_x - toolbar_w / 2.0).clamp(screen.min.x + 8.0, (screen.max.x - toolbar_w - 8.0).max(screen.min.x + 8.0));
+    let mut ty = image_rect.max.y + 14.0;
+    if ty + toolbar_h > screen.max.y {
+        ty = (screen.max.y - toolbar_h - 10.0).max(screen.min.y + 56.0);
+    }
+    if ann.overlay_rect.is_none() {
+        tx = screen.center().x - toolbar_w / 2.0;
+        ty = screen.max.y - toolbar_h + 2.0;
+    }
     egui::Area::new(egui::Id::new("toolbar"))
-        .fixed_pos(toolbar_pos)
+        .fixed_pos(Pos2::new(tx, ty))
         .show(&ctx, |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let tools = [
-                        (Tool::Move, "✥ Dời"),
-                        (Tool::Arrow, "➜ Mũi tên"),
-                        (Tool::Rect, "▭ Khung"),
-                        (Tool::Ellipse, "◯ Elip"),
-                        (Tool::Pen, "✎ Bút"),
-                        (Tool::Highlighter, "🖍 Dạ quang"),
-                        (Tool::Counter, "① Số"),
-                        (Tool::Text, "T Chữ"),
-                        (Tool::Blur, "▦ Mờ"),
-                    ];
-                    for (tool, label) in tools {
-                        if ui.selectable_label(ann.tool == tool, label).clicked() {
-                            ann.tool = tool;
+            ui.set_width(toolbar_w);
+            egui::Frame::none()
+                .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 245))
+                .rounding(14.0)
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255,255,255,45)))
+                .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        // Logo
+                        ui.vertical(|ui| {
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                            let p = ui.painter_at(r);
+                            p.rect_filled(r, 8.0, CYAN);
+                            p.circle_filled(r.center(), 7.0, NAVY);
+                            p.circle_filled(r.center(), 3.0, CYAN);
+                            ui.label(egui::RichText::new("VSnap").size(12.0).color(Color32::WHITE).strong());
+                        });
+                        ui.separator();
+                        // Annotation tools
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new("Annotation Tools").size(11.0).color(Color32::from_gray(160)));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let tools = [
+                                    (Tool::Move, "Chọn / dời khung"),
+                                    (Tool::Arrow, "Mũi tên"),
+                                    (Tool::Rect, "Khung chữ nhật"),
+                                    (Tool::Ellipse, "Elip"),
+                                    (Tool::Pen, "Bút tự do"),
+                                    (Tool::Highlighter, "Dạ quang"),
+                                    (Tool::Counter, "Đánh số 1-2-3"),
+                                    (Tool::Text, "Chữ"),
+                                    (Tool::Blur, "Mờ / pixelate che thông tin"),
+                                ];
+                                for (tool, tip) in tools {
+                                    if icon_button(ui, Glyph::Tool(tool), ann.tool == tool, tip).clicked() {
+                                        ann.tool = tool;
+                                    }
+                                }
+                            });
+                        });
+                        ui.separator();
+                        // Properties
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new("Properties").size(11.0).color(Color32::from_gray(160)));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                for i in [0usize, 1, 2, 3, 5, 4] {
+                                    let (name, c) = COLORS[i];
+                                    let fill = Color32::from_rgba_unmultiplied(c[0], c[1], c[2], 255);
+                                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                                    ui.painter().rect_filled(rect, 5.0, fill);
+                                    if ann.color_idx == i {
+                                        ui.painter().rect_stroke(rect.expand(2.0), 6.0, Stroke::new(2.0_f32, CYAN));
+                                    }
+                                    if resp.on_hover_text(name).clicked() {
+                                        ann.color_idx = i;
+                                    }
+                                }
+                            });
+                            ui.spacing_mut().slider_width = 145.0;
+                            ui.add(egui::Slider::new(&mut ann.width, 1.0..=10.0).show_value(false));
+                        });
+                        ui.separator();
+                        ui.vertical(|ui| {
+                            ui.add_space(14.0);
+                            ui.horizontal(|ui| {
+                                if icon_button(ui, Glyph::Undo, false, "Undo (Ctrl+Z)").clicked() {
+                                    if let Some(a) = ann.annotations.pop() { ann.redo.push(a); }
+                                }
+                                if icon_button(ui, Glyph::Redo, false, "Redo (Ctrl+Y)").clicked() {
+                                    if let Some(a) = ann.redo.pop() { ann.annotations.push(a); }
+                                }
+                            });
+                        });
+                        ui.separator();
+                        // Copy / Save / Upload
+                        for (glyph, shortcut, label, tip) in [
+                            (Glyph::Copy, "Ctrl+C", "Copy", "Copy ảnh đã gộp annotation"),
+                            (Glyph::Save, "Ctrl+S", "Save", "Lưu PNG/JPG"),
+                            (Glyph::Upload, "Ctrl+U", "Upload", "ImgBB / Freeimage / Postimages"),
+                        ] {
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new(shortcut).size(10.0).color(Color32::from_gray(160)));
+                                if icon_button(ui, glyph, false, tip).clicked() {
+                                    match glyph {
+                                        Glyph::Copy => action = Some(Action::Copy),
+                                        Glyph::Save => action = Some(Action::Save),
+                                        _ => ann.status = "Upload ImgBB/Freeimage/Postimages: bản v0.2 (chưa cấu hình API key)".into(),
+                                    }
+                                }
+                                ui.label(egui::RichText::new(label).size(12.0).color(Color32::WHITE));
+                            });
                         }
-                    }
-                    ui.separator();
-                    for (i, (name, c)) in COLORS.iter().enumerate() {
-                        let fill = Color32::from_rgba_unmultiplied(c[0], c[1], c[2], 255);
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
-                        ui.painter().rect_filled(rect, 4.0, fill);
-                        if ann.color_idx == i {
-                            ui.painter().rect_stroke(rect, 4.0, Stroke::new(2.0_f32, Color32::WHITE));
-                        }
-                        if resp.on_hover_text(*name).clicked() {
-                            ann.color_idx = i;
-                        }
-                    }
-                    ui.add(egui::Slider::new(&mut ann.width, 1.0..=10.0).show_value(false));
-                    ui.separator();
-                    if ui.button("↩").on_hover_text("Undo (Ctrl+Z)").clicked() {
-                        if let Some(a) = ann.annotations.pop() {
-                            ann.redo.push(a);
-                        }
-                    }
-                    if ui.button("↪").on_hover_text("Redo (Ctrl+Y)").clicked() {
-                        if let Some(a) = ann.redo.pop() {
-                            ann.annotations.push(a);
-                        }
-                    }
-                    ui.separator();
-                    if ui.button("📋 Copy").clicked() {
-                        action = Some(Action::Copy);
-                    }
-                    if ui.button("💾 Lưu").clicked() {
-                        action = Some(Action::Save);
-                    }
-                    if ui.button("✕ Hủy").clicked() {
-                        action = Some(Action::Cancel);
+                        ui.vertical(|ui| {
+                            ui.add_space(14.0);
+                            if icon_button(ui, Glyph::Cancel, false, "Hủy (Esc)").clicked() {
+                                action = Some(Action::Cancel);
+                            }
+                        });
+                    });
+                    if !ann.status.is_empty() {
+                        ui.label(egui::RichText::new(&ann.status).size(12.0).color(Color32::from_rgb(250, 204, 21)));
                     }
                 });
-                if !ann.status.is_empty() {
-                    ui.label(&ann.status);
-                }
-            });
         });
 
     action
