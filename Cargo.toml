@@ -1,8 +1,8 @@
 [package]
-name = "vsnap"
-version = "0.2.3"
+name = "vnsnap"
+version = "0.2.4"
 edition = "2021"
-description = "VSnap - chụp ảnh màn hình Windows siêu nhẹ, chạy ngầm ở System Tray"
+description = "VNSnap - chụp ảnh màn hình Windows siêu nhẹ, chạy ngầm ở System Tray"
 license = "MIT"
 authors = ["TungTQ <https://so1.asia>"]
 

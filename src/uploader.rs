@@ -84,7 +84,7 @@ fn post_form(url: &str, fields: &[(&str, &str)], key: &str) -> Result<(u16, Stri
     match agent
         .post(url)
         .set("Content-Type", "application/x-www-form-urlencoded")
-        .set("User-Agent", concat!("VSnap/", env!("CARGO_PKG_VERSION")))
+        .set("User-Agent", concat!("VNSnap/", env!("CARGO_PKG_VERSION")))
         .send_string(&form_body(fields))
     {
         Ok(resp) => {
@@ -138,7 +138,7 @@ fn short(body: &str) -> String {
     t.replace('\n', " ")
 }
 
-/// Upload PNG bytes. `name` là tên file không đuôi (VD VSnap_20261231_133700).
+/// Upload PNG bytes. `name` là tên file không đuôi (VD VNSnap_20261231_133700).
 pub fn upload(host: Host, key: &str, png: &[u8], name: &str) -> Result<UploadResult, String> {
     let key = key.trim();
     if key.is_empty() {
@@ -242,11 +242,13 @@ pub struct HistoryEntry {
 }
 
 fn history_path() -> Option<PathBuf> {
-    directories::ProjectDirs::from("", "", "VSnap")
+    directories::ProjectDirs::from("", "", "VNSnap")
         .map(|d| d.config_dir().join("history.json"))
 }
 
 pub fn load_history() -> Vec<HistoryEntry> {
+    // Đổi tên VSnap -> VNSnap: chuyển lịch sử upload cũ sang thư mục mới.
+    crate::config::migrate_legacy_file("history.json");
     if let Some(path) = history_path() {
         if let Ok(text) = std::fs::read_to_string(&path) {
             if let Ok(list) = serde_json::from_str(&text) {

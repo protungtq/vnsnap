@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 fn default_save_dir() -> String {
     directories::UserDirs::new()
-        .and_then(|d| d.picture_dir().map(|p| p.join("VSnap")))
-        .unwrap_or_else(|| PathBuf::from("VSnap"))
+        .and_then(|d| d.picture_dir().map(|p| p.join("VNSnap")))
+        .unwrap_or_else(|| PathBuf::from("VNSnap"))
         .to_string_lossy()
         .into_owned()
 }
@@ -74,8 +74,32 @@ impl Default for Config {
 }
 
 fn config_path() -> Option<PathBuf> {
+    directories::ProjectDirs::from("", "", "VNSnap")
+        .map(|d| d.config_dir().join("config.json"))
+}
+
+/// Thư mục cấu hình của tên cũ VSnap (trước bản 0.2.4 đổi sang VNSnap).
+/// Chỉ dùng để chuyển cấu hình cũ sang, không ghi thêm vào đây nữa.
+fn legacy_config_path() -> Option<PathBuf> {
     directories::ProjectDirs::from("", "", "VSnap")
         .map(|d| d.config_dir().join("config.json"))
+}
+
+/// Nếu file ở thư mục VNSnap chưa có mà bản cũ VSnap có, sao chép sang
+/// để giữ nguyên API key / phím tắt / lịch sử upload sau khi đổi tên.
+pub fn migrate_legacy_file(file_name: &str) {
+    let new_path = directories::ProjectDirs::from("", "", "VNSnap")
+        .map(|d| d.config_dir().join(file_name));
+    let legacy_path = directories::ProjectDirs::from("", "", "VSnap")
+        .map(|d| d.config_dir().join(file_name));
+    if let (Some(new_path), Some(legacy_path)) = (new_path, legacy_path) {
+        if !new_path.exists() && legacy_path.exists() {
+            if let Some(parent) = new_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::copy(&legacy_path, &new_path);
+        }
+    }
 }
 
 impl Config {
@@ -96,7 +120,10 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        if let Some(path) = config_path() {
+        // Đổi tên VSnap -> VNSnap: chuyển config cũ sang thư mục mới
+        // (giữ API key, phím tắt, thư mục lưu) rồi mới đọc.
+        migrate_legacy_file("config.json");
+        for path in [config_path(), legacy_config_path()].into_iter().flatten() {
             if let Ok(text) = std::fs::read_to_string(&path) {
                 if let Ok(cfg) = serde_json::from_str(&text) {
                     return cfg;

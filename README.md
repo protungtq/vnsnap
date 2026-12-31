@@ -1,4 +1,4 @@
-# VSnap
+# VNSnap
 
 Ứng dụng chụp ảnh màn hình Windows 10/11 siêu nhẹ viết bằng Rust, chạy ngầm ở System Tray.
 Copyright TungTQ — https://so1.asia — Giấy phép MIT.
@@ -12,12 +12,12 @@ Copyright TungTQ — https://so1.asia — Giấy phép MIT.
   chữ, làm mờ pixelate che thông tin nhạy cảm; 6 màu, chỉnh độ dày nét,
   `Ctrl+Z` undo, `Ctrl+Y` redo, `Esc` hủy.
 - `Ctrl+C` copy ảnh đã gộp annotation vào clipboard.
-- `Ctrl+S` lưu `VSnap_YYYYMMDD_HHMMSS.png` (hoặc `.jpg`) vào thư mục cấu hình
-  (mặc định `Pictures/VSnap`).
+- `Ctrl+S` lưu `VNSnap_YYYYMMDD_HHMMSS.png` (hoặc `.jpg`) vào thư mục cấu hình
+  (mặc định `Pictures/VNSnap`).
 - `Ctrl+U` hoặc nút Upload: tải ảnh đã gộp annotation lên ImgBB / Freeimage /
   Postimages (chọn host mặc định trong Cài đặt), xong link tự copy vào clipboard.
 - Menu tray: chụp vùng/cửa sổ/toàn màn hình, Cài đặt, Thoát.
-  Nhấp đúp icon tray mở Cài đặt. Chỉ một bản VSnap chạy tại một thời điểm:
+  Nhấp đúp icon tray mở Cài đặt. Chỉ một bản VNSnap chạy tại một thời điểm:
   mở thêm bản mới sẽ hiện cửa sổ của bản đang chạy ở tray.
 - Phím tắt đổi được trong Cài đặt (mục Phím tắt: bấm "Bấm phím…" rồi nhấn
   tổ hợp phím, hoặc gõ dạng `Ctrl+Shift+A`), lưu là dùng ngay không cần
@@ -25,9 +25,11 @@ Copyright TungTQ — https://so1.asia — Giấy phép MIT.
 - Cài đặt: thư mục lưu, PNG/JPG + chất lượng JPG, host upload mặc định,
   API key ImgBB/Freeimage/Postimages (ô nhập ẩn ký tự, có nút hiện key),
   lịch sử upload (copy link / mở / xóa từng mục hoặc xóa hết).
-- Cấu hình lưu ở `%APPDATA%/VSnap/config.json`, lịch sử ở
-  `%APPDATA%/VSnap/history.json`. API key chỉ lưu trên máy của bạn,
-  chỉ gửi tới host tương ứng khi upload.
+- Cấu hình lưu ở `%APPDATA%/VNSnap/config.json`, lịch sử ở
+  `%APPDATA%/VNSnap/history.json`. API key chỉ lưu trên máy của bạn,
+  chỉ gửi tới host tương ứng khi upload. Nâng cấp từ bản VSnap cũ:
+  lần mở đầu tiên VNSnap tự sao chép `config.json`/`history.json` từ
+  `%APPDATA%/VSnap/` sang, giữ nguyên API key, phím tắt và thư mục lưu.
 
 Linux/macOS: v0.3.
 
@@ -35,7 +37,7 @@ Linux/macOS: v0.3.
 
 ```powershell
 cargo build --release
-# File chạy: target\release\vsnap.exe
+# File chạy: target\release\vnsnap.exe
 ```
 
-Hoặc tải artifact `VSnap-windows` từ GitHub Actions (workflow Build VSnap Windows).
+Hoặc tải artifact `VNSnap-windows` từ GitHub Actions (workflow Build VNSnap Windows).

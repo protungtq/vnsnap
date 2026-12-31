@@ -31,7 +31,7 @@ impl Hotkeys {
     }
 
     /// Đổi phím tắt ngay trong lúc app đang chạy: hủy đăng ký bộ cũ
-    /// rồi đăng ký bộ mới, không cần thoát/mở lại VSnap.
+    /// rồi đăng ký bộ mới, không cần thoát/mở lại VNSnap.
     pub fn replace(&mut self, specs: &[String; 3]) {
         for key in self.registered.drain(..) {
             let _ = self.manager.unregister(key);

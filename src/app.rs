@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 /// HWND thật của cửa sổ chính, main.rs lấy từ raw-window-handle lúc khởi tạo.
 /// Thread tray/hotkey dùng handle này để ẩn/hiện cửa sổ; tìm theo tiêu đề
-/// ("VSnap") không thấy vì tiêu đề thật là "VSnap — Cài đặt" — đó là lý do
+/// ("VNSnap") không thấy vì tiêu đề thật là "VNSnap — Cài đặt" — đó là lý do
 /// bản cũ ẩn xuống tray rồi bấm menu/phím tắt không hiện lại được.
 static WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
 
@@ -75,7 +75,7 @@ enum Command {
     Uploaded(Host, Result<UploadResult, String>),
 }
 
-pub struct VSnapApp {
+pub struct VNSnapApp {
     config: Config,
     state: State,
     tray: Option<Tray>,
@@ -97,7 +97,7 @@ pub struct VSnapApp {
     settings_status: String,
 }
 
-impl VSnapApp {
+impl VNSnapApp {
     pub fn new(ctx: egui::Context) -> Self {
         let config = Config::load();
         let mut errors = Vec::new();
@@ -365,7 +365,7 @@ fn show_overlay(ctx: &egui::Context) {
     ctx.send_viewport_cmd(ViewportCommand::Focus);
 }
 
-impl eframe::App for VSnapApp {
+impl eframe::App for VNSnapApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.12, 0.12, 0.14, 1.0]
     }
@@ -427,7 +427,7 @@ enum Action {
     CloseSettings,
 }
 
-impl VSnapApp {
+impl VNSnapApp {
     fn handle_action(&mut self, ctx: &egui::Context, action: Action) {
         match action {
             Action::StartCapture(mode) => self.start_capture(ctx, mode),
@@ -480,7 +480,7 @@ impl VSnapApp {
                 if let State::Annotating(ann) = &mut self.state {
                     if key.is_empty() {
                         ann.status = format!(
-                            "Chưa gắn API key {} — mở Cài đặt (chuột phải icon VSnap ở khay hệ thống) → mục Upload để nhập key",
+                            "Chưa gắn API key {} — mở Cài đặt (chuột phải icon VNSnap ở khay hệ thống) → mục Upload để nhập key",
                             host.label()
                         );
                     } else {
@@ -491,7 +491,7 @@ impl VSnapApp {
                         std::thread::spawn(move || {
                             let result = encode_png(&rendered).and_then(|png| {
                                 let name = format!(
-                                    "VSnap_{}",
+                                    "VNSnap_{}",
                                     chrono::Local::now().format("%Y%m%d_%H%M%S")
                                 );
                                 uploader::upload(host, &key, &png, &name)
@@ -534,14 +534,14 @@ fn save_image(config: &Config, img: &RgbaImage) -> Result<std::path::PathBuf, St
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
     if config.format_jpg {
-        let path = dir.join(format!("VSnap_{stamp}.jpg"));
+        let path = dir.join(format!("VNSnap_{stamp}.jpg"));
         let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
         let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
         let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, config.jpg_quality);
         rgb.write_with_encoder(encoder).map_err(|e| e.to_string())?;
         Ok(path)
     } else {
-        let path = dir.join(format!("VSnap_{stamp}.png"));
+        let path = dir.join(format!("VNSnap_{stamp}.png"));
         img.save(&path).map_err(|e| e.to_string())?;
         Ok(path)
     }
@@ -711,7 +711,7 @@ fn ui_settings(
             ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.label(
-                    egui::RichText::new("VSnap")
+                    egui::RichText::new("VNSnap")
                         .size(26.0)
                         .strong()
                         .color(text),
@@ -812,7 +812,7 @@ fn ui_settings(
                 ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(
-                        "Bấm \u{201c}Bấm phím\u{2026}\u{201d} rồi nhấn tổ hợp phím muốn dùng, hoặc gõ trực tiếp dạng Ctrl+Shift+A. Bấm Lưu cài đặt là phím mới dùng được ngay, không cần mở lại VSnap.",
+                        "Bấm \u{201c}Bấm phím\u{2026}\u{201d} rồi nhấn tổ hợp phím muốn dùng, hoặc gõ trực tiếp dạng Ctrl+Shift+A. Bấm Lưu cài đặt là phím mới dùng được ngay, không cần mở lại VNSnap.",
                     )
                     .size(13.0)
                     .color(muted),
@@ -905,7 +905,7 @@ fn ui_settings(
                     .min_size(Vec2::new(138.0, 36.0));
                     if ui.add(pick).clicked() {
                         let mut dialog = rfd::FileDialog::new()
-                            .set_title("Chọn thư mục lưu ảnh VSnap");
+                            .set_title("Chọn thư mục lưu ảnh VNSnap");
                         if std::path::Path::new(&config.save_dir).is_dir() {
                             dialog = dialog.set_directory(&config.save_dir);
                         }
@@ -1057,7 +1057,7 @@ fn ui_settings(
         ui.add_space(14.0);
         ui.label(
             egui::RichText::new(
-                "VSnap chạy ngầm ở khay hệ thống (góc phải thanh taskbar). Đóng cửa sổ này ứng dụng vẫn chạy; muốn tắt hẳn, bấm chuột phải biểu tượng VSnap ở khay hệ thống rồi chọn Thoát VSnap.",
+                "VNSnap chạy ngầm ở khay hệ thống (góc phải thanh taskbar). Đóng cửa sổ này ứng dụng vẫn chạy; muốn tắt hẳn, bấm chuột phải biểu tượng VNSnap ở khay hệ thống rồi chọn Thoát VNSnap.",
             )
             .size(13.0)
             .color(muted),
@@ -1096,7 +1096,7 @@ const CYAN: Color32 = Color32::from_rgb(34, 211, 238);
 
 /// Thanh pill đen trên cùng như ảnh mẫu: logo + hướng dẫn phím.
 fn draw_top_bar(painter: &egui::Painter, screen: Rect) {
-    let text = "VSnap   |   Kéo để chọn vùng  •  Esc để hủy  •  Enter để chụp  •  Ctrl+C để copy";
+    let text = "VNSnap   |   Kéo để chọn vùng  •  Esc để hủy  •  Enter để chụp  •  Ctrl+C để copy";
     let font = egui::FontId::proportional(14.0);
     let galley = painter.layout_no_wrap(text.to_owned(), font, Color32::WHITE);
     let w = galley.size().x + 44.0;
@@ -1572,7 +1572,7 @@ fn ui_annotating(ui: &mut egui::Ui, ann: &mut Annotate) -> Option<Action> {
                             p.rect_filled(r, 8.0, CYAN);
                             p.circle_filled(r.center(), 7.0, NAVY);
                             p.circle_filled(r.center(), 3.0, CYAN);
-                            ui.label(egui::RichText::new("VSnap").size(12.0).color(Color32::WHITE).strong());
+                            ui.label(egui::RichText::new("VNSnap").size(12.0).color(Color32::WHITE).strong());
                         });
                         ui.separator();
                         // Annotation tools
@@ -1734,9 +1734,9 @@ fn draw_annotation(
     }
 }
 
-/// Ẩn/hiện cửa sổ VSnap bằng Win32 trực tiếp trên HWND thật đã lưu —
+/// Ẩn/hiện cửa sổ VNSnap bằng Win32 trực tiếp trên HWND thật đã lưu —
 /// dùng được cả khi cửa sổ đang ẩn xuống tray. Không tìm theo tiêu đề:
-/// tiêu đề thật là "VSnap — Cài đặt", tìm "VSnap" không bao giờ thấy
+/// tiêu đề thật là "VNSnap — Cài đặt", tìm "VNSnap" không bao giờ thấy
 /// (lỗi khiến bản cũ bấm menu tray/phím tắt không hiện lại được).
 #[cfg(windows)]
 fn set_window_visible(visible: bool) {
@@ -1747,7 +1747,7 @@ fn set_window_visible(visible: bool) {
         let mut hwnd = WINDOW_HWND.load(Ordering::SeqCst) as windows_sys::Win32::Foundation::HWND;
         if hwnd.is_null() || IsWindow(hwnd) == 0 {
             // Dự phòng: tìm theo tiêu đề đầy đủ.
-            for title in ["VSnap — Cài đặt", "VSnap"] {
+            for title in ["VNSnap — Cài đặt", "VNSnap", "VSnap — Cài đặt", "VSnap"] {
                 let wide: Vec<u16> = format!("{title}\0").encode_utf16().collect();
                 hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
                 if !hwnd.is_null() {
@@ -1757,7 +1757,7 @@ fn set_window_visible(visible: bool) {
             }
         }
         if hwnd.is_null() {
-            crate::log_line("set_window_visible: khong tim thay cua so VSnap");
+            crate::log_line("set_window_visible: khong tim thay cua so VNSnap");
             return;
         }
         if visible {

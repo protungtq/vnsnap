@@ -46,7 +46,7 @@ pub fn build_tray(labels: &(String, String, String)) -> Result<Tray, String> {
     let window = MenuItem::new(format!("Chụp cửa sổ  ({})", labels.1), true, None);
     let fullscreen = MenuItem::new(format!("Chụp toàn màn hình  ({})", labels.2), true, None);
     let settings = MenuItem::new("Cài đặt", true, None);
-    let quit = MenuItem::new("Thoát VSnap", true, None);
+    let quit = MenuItem::new("Thoát VNSnap", true, None);
     menu.append(&region).map_err(|e| e.to_string())?;
     menu.append(&window).map_err(|e| e.to_string())?;
     menu.append(&fullscreen).map_err(|e| e.to_string())?;
@@ -64,7 +64,7 @@ pub fn build_tray(labels: &(String, String, String)) -> Result<Tray, String> {
     let items = (region, window, fullscreen);
     let icon = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip(format!("VSnap — {} chụp vùng", labels.0))
+        .with_tooltip(format!("VNSnap — {} chụp vùng", labels.0))
         .with_icon(make_icon()?)
         .build()
         .map_err(|e| e.to_string())?;
@@ -92,6 +92,6 @@ impl Tray {
             .set_text(format!("Chụp toàn màn hình  ({})", labels.2));
         let _ = self
             ._icon
-            .set_tooltip(Some(format!("VSnap — {} chụp vùng", labels.0)));
+            .set_tooltip(Some(format!("VNSnap — {} chụp vùng", labels.0)));
     }
 }
