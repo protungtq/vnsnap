@@ -605,11 +605,30 @@ fn ui_settings(
                         .size(13.5)
                         .color(muted),
                 );
-                ui.add(
-                    egui::TextEdit::singleline(&mut config.save_dir)
-                        .desired_width(f32::INFINITY)
-                        .margin(Vec2::new(10.0, 8.0)),
-                );
+                ui.horizontal(|ui| {
+                    let avail = ui.available_width();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut config.save_dir)
+                            .desired_width((avail - 150.0).max(120.0))
+                            .margin(Vec2::new(10.0, 8.0)),
+                    );
+                    let pick = egui::Button::new(
+                        egui::RichText::new("Chọn thư mục…").size(14.0).color(Color32::WHITE),
+                    )
+                    .fill(Color32::from_rgb(8, 145, 178))
+                    .rounding(8.0)
+                    .min_size(Vec2::new(138.0, 36.0));
+                    if ui.add(pick).clicked() {
+                        let mut dialog = rfd::FileDialog::new()
+                            .set_title("Chọn thư mục lưu ảnh VSnap");
+                        if std::path::Path::new(&config.save_dir).is_dir() {
+                            dialog = dialog.set_directory(&config.save_dir);
+                        }
+                        if let Some(dir) = dialog.pick_folder() {
+                            config.save_dir = dir.to_string_lossy().into_owned();
+                        }
+                    }
+                });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Định dạng:").color(muted));
@@ -1056,11 +1075,17 @@ fn ui_annotating(ui: &mut egui::Ui, ann: &mut Annotate) -> Option<Action> {
         }
         if undo {
             if let Some(a) = ann.annotations.pop() {
+                if let Annotation::Counter { number, .. } = a {
+                    ann.counter_next = number;
+                }
                 ann.redo.push(a);
             }
         }
         if redo {
             if let Some(a) = ann.redo.pop() {
+                if let Annotation::Counter { number, .. } = a {
+                    ann.counter_next = number + 1;
+                }
                 ann.annotations.push(a);
             }
         }
@@ -1108,8 +1133,9 @@ fn ui_annotating(ui: &mut egui::Ui, ann: &mut Annotate) -> Option<Action> {
         draw_annotation(&painter, a, image_rect, &ann.base, &ann.pixel_texture);
     }
 
-    // Tương tác vẽ trên ảnh
-    let response = ui.allocate_rect(image_rect, Sense::drag());
+    // Tương tác vẽ trên ảnh. PHẢI là click_and_drag: Sense::drag() không
+    // sinh sự kiện clicked() nên công cụ Đánh số và Chữ bấm không ăn.
+    let response = ui.allocate_rect(image_rect, Sense::click_and_drag());
     let color = COLORS[ann.color_idx].1;
     if ann.text_input.is_none() {
         match ann.tool {
@@ -1196,16 +1222,29 @@ fn ui_annotating(ui: &mut egui::Ui, ann: &mut Annotate) -> Option<Action> {
         let mut done = false;
         let mut cancel = false;
         egui::Area::new(egui::Id::new("text-input"))
+            .order(egui::Order::Foreground)
             .fixed_pos(screen_pos)
             .show(&ctx, |ui| {
-                let edit = ui.text_edit_singleline(text);
-                edit.request_focus();
-                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    done = true;
-                }
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    cancel = true;
-                }
+                egui::Frame::none()
+                    .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 245))
+                    .rounding(8.0)
+                    .stroke(Stroke::new(1.5_f32, CYAN))
+                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                    .show(ui, |ui| {
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(text)
+                                .hint_text("Gõ chữ rồi bấm Enter (Esc để hủy)")
+                                .desired_width(280.0)
+                                .font(egui::FontId::proportional(17.0)),
+                        );
+                        edit.request_focus();
+                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            done = true;
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            cancel = true;
+                        }
+                    });
             });
         if done || cancel {
             let (pos, text) = ann.text_input.take().unwrap();

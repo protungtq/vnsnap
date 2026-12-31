@@ -1,6 +1,6 @@
 [package]
 name = "vsnap"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "VSnap - chụp ảnh màn hình Windows siêu nhẹ, chạy ngầm ở System Tray"
 license = "MIT"
@@ -21,6 +21,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 ab_glyph = "0.2"
 ureq = { version = "2", default-features = false, features = ["native-tls", "gzip"] }
 base64 = "0.22"
+rfd = "0.15"
 
 [profile.release]
 opt-level = "z"
