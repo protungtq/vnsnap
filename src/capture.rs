@@ -7,7 +7,9 @@ pub fn capture_primary_monitor() -> Result<RgbaImage, String> {
         .find(|m| m.is_primary().unwrap_or(false))
         .or_else(|| monitors.first())
         .ok_or("Không tìm thấy màn hình")?;
-    monitor.capture_image().map_err(|e| e.to_string())
+    let mut img = monitor.capture_image().map_err(|e| e.to_string())?;
+    force_opaque(&mut img);
+    Ok(img)
 }
 
 pub fn capture_focused_window() -> Result<RgbaImage, String> {
@@ -27,7 +29,9 @@ pub fn capture_focused_window() -> Result<RgbaImage, String> {
             }),
     }
     .ok_or("Không tìm thấy cửa sổ để chụp")?;
-    window.capture_image().map_err(|e| e.to_string())
+    let mut img = window.capture_image().map_err(|e| e.to_string())?;
+    force_opaque(&mut img);
+    Ok(img)
 }
 
 pub fn crop(img: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> RgbaImage {
@@ -36,4 +40,12 @@ pub fn crop(img: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> RgbaImage {
     let w = w.min(img.width() - x).max(1);
     let h = h.min(img.height() - y).max(1);
     image::imageops::crop_imm(img, x, y, w, h).to_image()
+}
+
+/// Ảnh chụp trên Windows thường có kênh alpha = 0, đưa lên texture egui sẽ
+/// thành màn hình đen/trong suốt. Ép alpha đặc hoàn toàn.
+pub fn force_opaque(img: &mut RgbaImage) {
+    for px in img.pixels_mut() {
+        px[3] = 255;
+    }
 }

@@ -7,10 +7,11 @@ use crate::tray::{self, Tray};
 use egui::{Color32, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2, ViewportCommand};
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use image::RgbaImage;
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 use tray_icon::menu::MenuEvent;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum CaptureMode {
     Region,
     Window,
@@ -19,7 +20,6 @@ enum CaptureMode {
 
 enum State {
     Idle,
-    PendingCapture { mode: CaptureMode, frames: u8 },
     Selecting {
         frozen: RgbaImage,
         texture: TextureHandle,
@@ -50,16 +50,30 @@ struct Annotate {
     status: String,
 }
 
+/// Lệnh từ thread tray/hotkey gửi về UI thread.
+/// Quan trọng: khi cửa sổ ẩn xuống tray, eframe/winit trên Windows có thể
+/// ngừng gọi update() hoàn toàn, nên tray/hotkey KHÔNG được poll trong
+/// update(). Thread riêng nhận sự kiện, tự ẩn cửa sổ, chụp màn hình, rồi
+/// hiện lại cửa sổ + gửi kết quả về đây; lúc đó update() chạy lại và xử lý.
+enum Command {
+    Captured(CaptureMode, Result<RgbaImage, String>),
+    ShowSettings,
+}
+
 pub struct VSnapApp {
     config: Config,
     state: State,
-    tray: Option<Tray>,
-    hotkeys: Option<Hotkeys>,
+    _tray: Option<Tray>,
+    _hotkeys: Option<Hotkeys>,
     init_error: String,
+    quitting: bool,
+    commands: Receiver<Command>,
+    command_tx: Sender<Command>,
+    ctx: egui::Context,
 }
 
 impl VSnapApp {
-    pub fn new() -> Self {
+    pub fn new(ctx: egui::Context) -> Self {
         let mut errors = Vec::new();
         let tray = match tray::build_tray() {
             Ok(t) => Some(t),
@@ -75,23 +89,36 @@ impl VSnapApp {
                 None
             }
         };
+        if !errors.is_empty() {
+            crate::log_line(&format!("init errors: {}", errors.join("; ")));
+        }
+        let (command_tx, commands) = channel::<Command>();
+        spawn_event_thread(&tray, &hotkeys, command_tx.clone(), ctx.clone());
         Self {
             config: Config::load(),
-            state: State::Idle,
-            tray,
-            hotkeys,
+            // Mở app là hiện cửa sổ Cài đặt/hướng dẫn, không ẩn im lặng.
+            state: State::Settings,
+            _tray: tray,
+            _hotkeys: hotkeys,
             init_error: errors.join("; "),
+            quitting: false,
+            commands,
+            command_tx,
+            ctx,
         }
     }
 
-    fn start_capture(&mut self, ctx: &egui::Context, mode: CaptureMode) {
-        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-        self.state = State::PendingCapture { mode, frames: 3 };
+    fn start_capture(&mut self, _ctx: &egui::Context, mode: CaptureMode) {
+        crate::log_line(&format!("start_capture {mode:?}"));
+        let tx = self.command_tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || run_capture(mode, tx, ctx));
     }
 
-    fn do_capture(&mut self, ctx: &egui::Context, mode: CaptureMode) {
+    fn do_capture(&mut self, ctx: &egui::Context, mode: CaptureMode, result: Result<RgbaImage, String>) {
+        crate::log_line(&format!("do_capture {mode:?} ok={}", result.is_ok()));
         match mode {
-            CaptureMode::Region => match capture::capture_primary_monitor() {
+            CaptureMode::Region => match result {
                 Ok(frozen) => {
                     let texture = load_texture(ctx, "frozen", &frozen);
                     self.state = State::Selecting {
@@ -104,11 +131,7 @@ impl VSnapApp {
                 }
                 Err(e) => self.toast(ctx, format!("Chụp lỗi: {e}")),
             },
-            CaptureMode::Fullscreen => match capture::capture_primary_monitor() {
-                Ok(img) => self.open_editor_window(ctx, img),
-                Err(e) => self.toast(ctx, format!("Chụp lỗi: {e}")),
-            },
-            CaptureMode::Window => match capture::capture_focused_window() {
+            CaptureMode::Fullscreen | CaptureMode::Window => match result {
                 Ok(img) => self.open_editor_window(ctx, img),
                 Err(e) => self.toast(ctx, format!("Chụp lỗi: {e}")),
             },
@@ -161,42 +184,23 @@ impl VSnapApp {
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
     }
 
-    fn poll_events(&mut self, ctx: &egui::Context) {
-        while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
-            if event.state != HotKeyState::Pressed {
-                continue;
-            }
-            if let Some(hk) = &self.hotkeys {
-                if event.id == hk.region_id {
-                    self.start_capture(ctx, CaptureMode::Region);
-                } else if event.id == hk.window_id {
-                    self.start_capture(ctx, CaptureMode::Window);
-                } else if event.id == hk.fullscreen_id {
-                    self.start_capture(ctx, CaptureMode::Fullscreen);
-                }
-            }
-        }
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if let Some(tray) = &self.tray {
-                if event.id == tray.region_id {
-                    self.start_capture(ctx, CaptureMode::Region);
-                } else if event.id == tray.window_id {
-                    self.start_capture(ctx, CaptureMode::Window);
-                } else if event.id == tray.fullscreen_id {
-                    self.start_capture(ctx, CaptureMode::Fullscreen);
-                } else if event.id == tray.settings_id {
+    fn drain_commands(&mut self, ctx: &egui::Context) {
+        while let Ok(cmd) = self.commands.try_recv() {
+            match cmd {
+                Command::Captured(mode, result) => self.do_capture(ctx, mode, result),
+                Command::ShowSettings => {
                     self.state = State::Settings;
                     ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
                     ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
+                    ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
                     ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(520.0, 420.0)));
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
-                } else if event.id == tray.quit_id {
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
         }
     }
+
 }
 
 fn load_texture(ctx: &egui::Context, name: &str, img: &RgbaImage) -> TextureHandle {
@@ -216,33 +220,27 @@ fn show_overlay(ctx: &egui::Context) {
 }
 
 impl eframe::App for VSnapApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.12, 0.12, 0.14, 1.0]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(80));
-        self.poll_events(ctx);
-
-        // Đếm ngược vài frame để cửa sổ ẩn hẳn rồi mới chụp
-        let pending = match &mut self.state {
-            State::PendingCapture { mode, frames } => {
-                if *frames > 0 {
-                    *frames -= 1;
-                    None
-                } else {
-                    Some(*mode)
-                }
-            }
-            _ => None,
-        };
-        if let Some(mode) = pending {
-            self.do_capture(ctx, mode);
+        // Đóng cửa sổ = ẩn xuống tray, chỉ Thoát ở menu tray mới tắt hẳn.
+        if !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.hide(ctx);
+            return;
         }
+        self.drain_commands(ctx);
 
-        if matches!(self.state, State::Idle | State::PendingCapture { .. }) {
+        if matches!(self.state, State::Idle) {
             return;
         }
 
         let mut action: Option<Action> = None;
         egui::CentralPanel::default()
-            .frame(egui::Frame::none())
+            .frame(egui::Frame::none().fill(ctx.style().visuals.panel_fill))
             .show(ctx, |ui| {
                 action = match &mut self.state {
                     State::Selecting { frozen, texture, drag_start, selection } => {
@@ -273,6 +271,7 @@ impl eframe::App for VSnapApp {
 }
 
 enum Action {
+    StartCapture(CaptureMode),
     Cancel,
     ConfirmSelection(Rect),
     Copy,
@@ -283,6 +282,7 @@ enum Action {
 impl VSnapApp {
     fn handle_action(&mut self, ctx: &egui::Context, action: Action) {
         match action {
+            Action::StartCapture(mode) => self.start_capture(ctx, mode),
             Action::Cancel | Action::CloseSettings => self.hide(ctx),
             Action::ConfirmSelection(rect) => {
                 let old = std::mem::replace(&mut self.state, State::Idle);
@@ -362,6 +362,18 @@ fn ui_settings(ui: &mut egui::Ui, config: &mut Config, init_error: &str) -> Opti
         ui.heading("VSnap — Cài đặt");
         ui.add_space(8.0);
         ui.label("Phím tắt: Ctrl+Shift+A chụp vùng · Ctrl+Shift+W chụp cửa sổ · Ctrl+Shift+F toàn màn hình");
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button("📷 Chụp vùng").clicked() {
+                action = Some(Action::StartCapture(CaptureMode::Region));
+            }
+            if ui.button("🪟 Chụp cửa sổ").clicked() {
+                action = Some(Action::StartCapture(CaptureMode::Window));
+            }
+            if ui.button("🖥 Toàn màn hình").clicked() {
+                action = Some(Action::StartCapture(CaptureMode::Fullscreen));
+            }
+        });
         if !init_error.is_empty() {
             ui.colored_label(Color32::RED, init_error);
         }
@@ -378,6 +390,7 @@ fn ui_settings(ui: &mut egui::Ui, config: &mut Config, init_error: &str) -> Opti
             ui.add(egui::Slider::new(&mut config.jpg_quality, 40..=100).text("Chất lượng JPG"));
         }
         ui.add_space(8.0);
+        ui.label("VSnap đang chạy ở khay hệ thống (góc phải thanh taskbar). Đóng cửa sổ này app vẫn chạy ngầm; muốn tắt hẳn bấm chuột phải icon VSnap ở tray > Thoát VSnap.");
         ui.label("Upload ImgBB/Freeimage/Postimages + Lịch sử: bản v0.2.");
         ui.add_space(14.0);
         ui.horizontal(|ui| {
@@ -819,4 +832,115 @@ fn draw_annotation(
             painter.rect_stroke(r, 0.0, Stroke::new(1.0_f32, Color32::from_gray(160)));
         }
     }
+}
+
+/// Ẩn/hiện cửa sổ VSnap bằng Win32 trực tiếp — dùng được cả khi
+/// eframe không còn gọi update() vì cửa sổ đang ẩn.
+#[cfg(windows)]
+fn set_window_visible(visible: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
+    };
+    let title: Vec<u16> = "VSnap\0".encode_utf16().collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        if !hwnd.is_null() {
+            if visible {
+                ShowWindow(hwnd, SW_RESTORE);
+                ShowWindow(hwnd, SW_SHOW);
+                SetForegroundWindow(hwnd);
+            } else {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        } else {
+            crate::log_line("set_window_visible: khong tim thay cua so VSnap");
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn set_window_visible(_visible: bool) {}
+
+/// Ẩn cửa sổ, chờ ẩn hẳn, chụp, gửi kết quả về UI, hiện lại cửa sổ.
+fn run_capture(mode: CaptureMode, tx: Sender<Command>, ctx: egui::Context) {
+    set_window_visible(false);
+    std::thread::sleep(Duration::from_millis(400));
+    let result = match mode {
+        CaptureMode::Region | CaptureMode::Fullscreen => capture::capture_primary_monitor(),
+        CaptureMode::Window => capture::capture_focused_window(),
+    };
+    crate::log_line(&format!("run_capture {mode:?} ok={}", result.is_ok()));
+    let _ = tx.send(Command::Captured(mode, result));
+    set_window_visible(true);
+    ctx.request_repaint();
+}
+
+fn spawn_event_thread(
+    tray: &Option<Tray>,
+    hotkeys: &Option<Hotkeys>,
+    tx: Sender<Command>,
+    ctx: egui::Context,
+) {
+    let tray_ids = tray.as_ref().map(|t| {
+        (
+            t.region_id.clone(),
+            t.window_id.clone(),
+            t.fullscreen_id.clone(),
+            t.settings_id.clone(),
+            t.quit_id.clone(),
+        )
+    });
+    let hotkey_ids = hotkeys
+        .as_ref()
+        .map(|h| (h.region_id, h.window_id, h.fullscreen_id));
+    std::thread::spawn(move || loop {
+        let mut acted = false;
+        while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
+            acted = true;
+            if event.state != HotKeyState::Pressed {
+                continue;
+            }
+            if let Some((region, window, fullscreen)) = hotkey_ids {
+                let mode = if event.id == region {
+                    Some(CaptureMode::Region)
+                } else if event.id == window {
+                    Some(CaptureMode::Window)
+                } else if event.id == fullscreen {
+                    Some(CaptureMode::Fullscreen)
+                } else {
+                    None
+                };
+                if let Some(mode) = mode {
+                    crate::log_line(&format!("hotkey {mode:?}"));
+                    run_capture(mode, tx.clone(), ctx.clone());
+                }
+            }
+        }
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
+            acted = true;
+            if let Some((region, window, fullscreen, settings, quit)) = &tray_ids {
+                if &event.id == region {
+                    crate::log_line("tray region");
+                    run_capture(CaptureMode::Region, tx.clone(), ctx.clone());
+                } else if &event.id == window {
+                    crate::log_line("tray window");
+                    run_capture(CaptureMode::Window, tx.clone(), ctx.clone());
+                } else if &event.id == fullscreen {
+                    crate::log_line("tray fullscreen");
+                    run_capture(CaptureMode::Fullscreen, tx.clone(), ctx.clone());
+                } else if &event.id == settings {
+                    crate::log_line("tray settings");
+                    let _ = tx.send(Command::ShowSettings);
+                    set_window_visible(true);
+                    ctx.request_repaint();
+                } else if &event.id == quit {
+                    crate::log_line("tray quit");
+                    std::process::exit(0);
+                }
+            }
+        }
+        if !acted {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    });
 }

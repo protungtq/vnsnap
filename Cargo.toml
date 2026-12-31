@@ -1,13 +1,13 @@
 [package]
 name = "vsnap"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2021"
 description = "VSnap - chụp ảnh màn hình Windows siêu nhẹ, chạy ngầm ở System Tray"
 license = "MIT"
 authors = ["TungTQ <https://so1.asia>"]
 
 [dependencies]
-eframe = "0.29"
+eframe = { version = "0.29", features = ["wgpu"] }
 egui = "0.29"
 xcap = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
@@ -25,3 +25,6 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
