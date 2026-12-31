@@ -1,0 +1,822 @@
+use crate::capture;
+use crate::clipboard;
+use crate::config::Config;
+use crate::editor::{self, Annotation, Tool, COLORS};
+use crate::hotkey::{self, Hotkeys};
+use crate::tray::{self, Tray};
+use egui::{Color32, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2, ViewportCommand};
+use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
+use image::RgbaImage;
+use std::time::{Duration, Instant};
+use tray_icon::menu::MenuEvent;
+
+#[derive(Clone, Copy, PartialEq)]
+enum CaptureMode {
+    Region,
+    Window,
+    Fullscreen,
+}
+
+enum State {
+    Idle,
+    PendingCapture { mode: CaptureMode, frames: u8 },
+    Selecting {
+        frozen: RgbaImage,
+        texture: TextureHandle,
+        drag_start: Option<Pos2>,
+        selection: Option<Rect>,
+    },
+    Annotating(Box<Annotate>),
+    Settings,
+    Toast { message: String, until: Instant },
+}
+
+struct Annotate {
+    base: RgbaImage,
+    texture: TextureHandle,
+    pixel_texture: TextureHandle,
+    annotations: Vec<Annotation>,
+    redo: Vec<Annotation>,
+    tool: Tool,
+    color_idx: usize,
+    width: f32,
+    counter_next: u32,
+    /// Vùng ảnh trên màn hình overlay (chụp vùng) — None nghĩa là cửa sổ thường, ảnh fit cửa sổ.
+    overlay_rect: Option<Rect>,
+    frozen: Option<(RgbaImage, TextureHandle)>,
+    draft: Option<Annotation>,
+    text_input: Option<([f32; 2], String)>,
+    move_drag: Option<(Pos2, Rect)>,
+    status: String,
+}
+
+pub struct VSnapApp {
+    config: Config,
+    state: State,
+    tray: Option<Tray>,
+    hotkeys: Option<Hotkeys>,
+    init_error: String,
+}
+
+impl VSnapApp {
+    pub fn new() -> Self {
+        let mut errors = Vec::new();
+        let tray = match tray::build_tray() {
+            Ok(t) => Some(t),
+            Err(e) => {
+                errors.push(format!("Tray: {e}"));
+                None
+            }
+        };
+        let hotkeys = match hotkey::register_hotkeys() {
+            Ok(h) => Some(h),
+            Err(e) => {
+                errors.push(format!("Phím tắt: {e}"));
+                None
+            }
+        };
+        Self {
+            config: Config::load(),
+            state: State::Idle,
+            tray,
+            hotkeys,
+            init_error: errors.join("; "),
+        }
+    }
+
+    fn start_capture(&mut self, ctx: &egui::Context, mode: CaptureMode) {
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        self.state = State::PendingCapture { mode, frames: 3 };
+    }
+
+    fn do_capture(&mut self, ctx: &egui::Context, mode: CaptureMode) {
+        match mode {
+            CaptureMode::Region => match capture::capture_primary_monitor() {
+                Ok(frozen) => {
+                    let texture = load_texture(ctx, "frozen", &frozen);
+                    self.state = State::Selecting {
+                        frozen,
+                        texture,
+                        drag_start: None,
+                        selection: None,
+                    };
+                    show_overlay(ctx);
+                }
+                Err(e) => self.toast(ctx, format!("Chụp lỗi: {e}")),
+            },
+            CaptureMode::Fullscreen => match capture::capture_primary_monitor() {
+                Ok(img) => self.open_editor_window(ctx, img),
+                Err(e) => self.toast(ctx, format!("Chụp lỗi: {e}")),
+            },
+            CaptureMode::Window => match capture::capture_focused_window() {
+                Ok(img) => self.open_editor_window(ctx, img),
+                Err(e) => self.toast(ctx, format!("Chụp lỗi: {e}")),
+            },
+        }
+    }
+
+    fn open_editor_window(&mut self, ctx: &egui::Context, img: RgbaImage) {
+        let texture = load_texture(ctx, "base", &img);
+        let pixel_texture = load_texture(ctx, "pixel", &editor::pixelated_copy(&img));
+        self.state = State::Annotating(Box::new(Annotate {
+            base: img,
+            texture,
+            pixel_texture,
+            annotations: Vec::new(),
+            redo: Vec::new(),
+            tool: Tool::Arrow,
+            color_idx: 0,
+            width: 3.0,
+            counter_next: 1,
+            overlay_rect: None,
+            frozen: None,
+            draft: None,
+            text_input: None,
+            move_drag: None,
+            status: String::new(),
+        }));
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1100.0, 760.0)));
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
+
+    fn toast(&mut self, ctx: &egui::Context, message: String) {
+        self.state = State::Toast {
+            message,
+            until: Instant::now() + Duration::from_millis(2600),
+        };
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(380.0, 64.0)));
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(24.0, 24.0)));
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+    }
+
+    fn hide(&mut self, ctx: &egui::Context) {
+        self.state = State::Idle;
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+    }
+
+    fn poll_events(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
+            if event.state != HotKeyState::Pressed {
+                continue;
+            }
+            if let Some(hk) = &self.hotkeys {
+                if event.id == hk.region_id {
+                    self.start_capture(ctx, CaptureMode::Region);
+                } else if event.id == hk.window_id {
+                    self.start_capture(ctx, CaptureMode::Window);
+                } else if event.id == hk.fullscreen_id {
+                    self.start_capture(ctx, CaptureMode::Fullscreen);
+                }
+            }
+        }
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
+            if let Some(tray) = &self.tray {
+                if event.id == tray.region_id {
+                    self.start_capture(ctx, CaptureMode::Region);
+                } else if event.id == tray.window_id {
+                    self.start_capture(ctx, CaptureMode::Window);
+                } else if event.id == tray.fullscreen_id {
+                    self.start_capture(ctx, CaptureMode::Fullscreen);
+                } else if event.id == tray.settings_id {
+                    self.state = State::Settings;
+                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
+                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(520.0, 420.0)));
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                } else if event.id == tray.quit_id {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
+    }
+}
+
+fn load_texture(ctx: &egui::Context, name: &str, img: &RgbaImage) -> TextureHandle {
+    let color = egui::ColorImage::from_rgba_unmultiplied(
+        [img.width() as usize, img.height() as usize],
+        img.as_raw(),
+    );
+    ctx.load_texture(name, color, egui::TextureOptions::LINEAR)
+}
+
+fn show_overlay(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
+    ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(ViewportCommand::Focus);
+}
+
+impl eframe::App for VSnapApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ctx.request_repaint_after(Duration::from_millis(80));
+        self.poll_events(ctx);
+
+        // Đếm ngược vài frame để cửa sổ ẩn hẳn rồi mới chụp
+        let pending = match &mut self.state {
+            State::PendingCapture { mode, frames } => {
+                if *frames > 0 {
+                    *frames -= 1;
+                    None
+                } else {
+                    Some(*mode)
+                }
+            }
+            _ => None,
+        };
+        if let Some(mode) = pending {
+            self.do_capture(ctx, mode);
+        }
+
+        if matches!(self.state, State::Idle | State::PendingCapture { .. }) {
+            return;
+        }
+
+        let mut action: Option<Action> = None;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none())
+            .show(ctx, |ui| {
+                action = match &mut self.state {
+                    State::Selecting { frozen, texture, drag_start, selection } => {
+                        ui_selecting(ui, frozen, texture, drag_start, selection)
+                    }
+                    State::Annotating(ann) => ui_annotating(ui, ann),
+                    State::Settings => ui_settings(ui, &mut self.config, &self.init_error),
+                    State::Toast { message, .. } => {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(egui::RichText::new(message.clone()).size(15.0));
+                        });
+                        None
+                    }
+                    _ => None,
+                };
+            });
+
+        if let State::Toast { until, .. } = &self.state {
+            if Instant::now() >= *until {
+                self.hide(ctx);
+            }
+        }
+
+        if let Some(action) = action {
+            self.handle_action(ctx, action);
+        }
+    }
+}
+
+enum Action {
+    Cancel,
+    ConfirmSelection(Rect),
+    Copy,
+    Save,
+    CloseSettings,
+}
+
+impl VSnapApp {
+    fn handle_action(&mut self, ctx: &egui::Context, action: Action) {
+        match action {
+            Action::Cancel | Action::CloseSettings => self.hide(ctx),
+            Action::ConfirmSelection(rect) => {
+                let old = std::mem::replace(&mut self.state, State::Idle);
+                if let State::Selecting { frozen, texture, .. } = old {
+                    let screen = ctx.screen_rect();
+                    let rx = frozen.width() as f32 / screen.width();
+                    let ry = frozen.height() as f32 / screen.height();
+                    let x = ((rect.min.x - screen.min.x) * rx).max(0.0) as u32;
+                    let y = ((rect.min.y - screen.min.y) * ry).max(0.0) as u32;
+                    let w = (rect.width() * rx) as u32;
+                    let h = (rect.height() * ry) as u32;
+                    let base = capture::crop(&frozen, x, y, w, h);
+                    let base_texture = load_texture(ctx, "base", &base);
+                    let pixel_texture = load_texture(ctx, "pixel", &editor::pixelated_copy(&base));
+                    self.state = State::Annotating(Box::new(Annotate {
+                        base,
+                        texture: base_texture,
+                        pixel_texture,
+                        annotations: Vec::new(),
+                        redo: Vec::new(),
+                        tool: Tool::Arrow,
+                        color_idx: 0,
+                        width: 3.0,
+                        counter_next: 1,
+                        overlay_rect: Some(rect),
+                        frozen: Some((frozen, texture)),
+                        draft: None,
+                        text_input: None,
+                        move_drag: None,
+                        status: String::new(),
+                    }));
+                }
+            }
+            Action::Copy => {
+                if let State::Annotating(ann) = &self.state {
+                    let rendered = editor::render(&ann.base, &ann.annotations);
+                    match clipboard::copy_image(&rendered) {
+                        Ok(()) => self.toast(ctx, "Đã copy ảnh vào clipboard".into()),
+                        Err(e) => self.toast(ctx, format!("Copy lỗi: {e}")),
+                    }
+                }
+            }
+            Action::Save => {
+                if let State::Annotating(ann) = &self.state {
+                    let rendered = editor::render(&ann.base, &ann.annotations);
+                    match save_image(&self.config, &rendered) {
+                        Ok(path) => self.toast(ctx, format!("Đã lưu {}", path.display())),
+                        Err(e) => self.toast(ctx, format!("Lưu lỗi: {e}")),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn save_image(config: &Config, img: &RgbaImage) -> Result<std::path::PathBuf, String> {
+    let dir = std::path::PathBuf::from(&config.save_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    if config.format_jpg {
+        let path = dir.join(format!("VSnap_{stamp}.jpg"));
+        let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+        let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, config.jpg_quality);
+        rgb.write_with_encoder(encoder).map_err(|e| e.to_string())?;
+        Ok(path)
+    } else {
+        let path = dir.join(format!("VSnap_{stamp}.png"));
+        img.save(&path).map_err(|e| e.to_string())?;
+        Ok(path)
+    }
+}
+
+fn ui_settings(ui: &mut egui::Ui, config: &mut Config, init_error: &str) -> Option<Action> {
+    let mut action = None;
+    egui::Frame::none().inner_margin(16.0).show(ui, |ui| {
+        ui.heading("VSnap — Cài đặt");
+        ui.add_space(8.0);
+        ui.label("Phím tắt: Ctrl+Shift+A chụp vùng · Ctrl+Shift+W chụp cửa sổ · Ctrl+Shift+F toàn màn hình");
+        if !init_error.is_empty() {
+            ui.colored_label(Color32::RED, init_error);
+        }
+        ui.add_space(10.0);
+        ui.label("Thư mục lưu ảnh");
+        ui.text_edit_singleline(&mut config.save_dir);
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label("Định dạng:");
+            ui.radio_value(&mut config.format_jpg, false, "PNG");
+            ui.radio_value(&mut config.format_jpg, true, "JPG");
+        });
+        if config.format_jpg {
+            ui.add(egui::Slider::new(&mut config.jpg_quality, 40..=100).text("Chất lượng JPG"));
+        }
+        ui.add_space(8.0);
+        ui.label("Upload ImgBB/Freeimage/Postimages + Lịch sử: bản v0.2.");
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            if ui.button("Lưu cài đặt").clicked() {
+                let _ = config.save();
+                action = Some(Action::CloseSettings);
+            }
+            if ui.button("Đóng").clicked() {
+                action = Some(Action::CloseSettings);
+            }
+        });
+    });
+    action
+}
+
+fn ui_selecting(
+    ui: &mut egui::Ui,
+    frozen: &RgbaImage,
+    texture: &TextureHandle,
+    drag_start: &mut Option<Pos2>,
+    selection: &mut Option<Rect>,
+) -> Option<Action> {
+    let screen = ui.ctx().screen_rect();
+    let response = ui.allocate_rect(screen, Sense::drag());
+    let painter = ui.painter_at(screen);
+    painter.image(texture.id(), screen, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+    painter.rect_filled(screen, 0.0, Color32::from_black_alpha(90));
+
+    if response.drag_started() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            *drag_start = Some(pos);
+            *selection = Some(Rect::from_min_max(pos, pos));
+        }
+    }
+    if response.dragged() {
+        if let (Some(start), Some(pos)) = (*drag_start, response.interact_pointer_pos()) {
+            *selection = Some(Rect::from_two_pos(start, pos));
+        }
+    }
+
+    let mut action = None;
+    if let Some(rect) = *selection {
+        // Hiện vùng chọn sáng rõ
+        let uv = Rect::from_min_max(
+            Pos2::new((rect.min.x - screen.min.x) / screen.width(), (rect.min.y - screen.min.y) / screen.height()),
+            Pos2::new((rect.max.x - screen.min.x) / screen.width(), (rect.max.y - screen.min.y) / screen.height()),
+        );
+        painter.image(texture.id(), rect, uv, Color32::WHITE);
+        painter.rect_stroke(rect, 0.0, Stroke::new(2.0_f32, Color32::from_rgb(59, 130, 246)));
+        let rx = frozen.width() as f32 / screen.width();
+        let label = format!("{} x {}", (rect.width() * rx) as u32, (rect.height() * rx) as u32);
+        painter.text(
+            rect.min + Vec2::new(4.0, -22.0),
+            egui::Align2::LEFT_BOTTOM,
+            label,
+            egui::FontId::proportional(15.0),
+            Color32::WHITE,
+        );
+        if response.drag_stopped() && rect.width() > 8.0 && rect.height() > 8.0 {
+            action = Some(Action::ConfirmSelection(rect));
+        }
+    }
+
+    // Kính lúp + tọa độ
+    if let Some(pos) = ui.ctx().pointer_latest_pos() {
+        let rx = frozen.width() as f32 / screen.width();
+        let px = ((pos.x - screen.min.x) * rx) as i32;
+        let py = ((pos.y - screen.min.y) * rx) as i32;
+        let zoom = 140.0;
+        let half = 28.0 / screen.width();
+        let uv = Rect::from_min_max(
+            Pos2::new((pos.x - screen.min.x) / screen.width() - half, (pos.y - screen.min.y) / screen.height() - half * screen.width() / screen.height()),
+            Pos2::new((pos.x - screen.min.x) / screen.width() + half, (pos.y - screen.min.y) / screen.height() + half * screen.width() / screen.height()),
+        );
+        let mut box_rect = Rect::from_min_size(pos + Vec2::new(24.0, 24.0), Vec2::splat(zoom));
+        if box_rect.max.x > screen.max.x {
+            box_rect = box_rect.translate(Vec2::new(-zoom - 48.0, 0.0));
+        }
+        if box_rect.max.y > screen.max.y {
+            box_rect = box_rect.translate(Vec2::new(0.0, -zoom - 48.0));
+        }
+        painter.rect_filled(box_rect, 6.0, Color32::BLACK);
+        painter.image(texture.id(), box_rect, uv, Color32::WHITE);
+        painter.rect_stroke(box_rect, 6.0, Stroke::new(1.5_f32, Color32::WHITE));
+        let c = box_rect.center();
+        painter.line_segment([Pos2::new(c.x - 8.0, c.y), Pos2::new(c.x + 8.0, c.y)], Stroke::new(1.0_f32, Color32::RED));
+        painter.line_segment([Pos2::new(c.x, c.y - 8.0), Pos2::new(c.x, c.y + 8.0)], Stroke::new(1.0_f32, Color32::RED));
+        painter.text(
+            box_rect.min + Vec2::new(6.0, 4.0),
+            egui::Align2::LEFT_TOP,
+            format!("X {px}  Y {py}"),
+            egui::FontId::proportional(13.0),
+            Color32::WHITE,
+        );
+    }
+
+    painter.text(
+        screen.center_top() + Vec2::new(0.0, 18.0),
+        egui::Align2::CENTER_TOP,
+        "Kéo để chọn vùng chụp — Esc để hủy",
+        egui::FontId::proportional(16.0),
+        Color32::WHITE,
+    );
+    if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        action = Some(Action::Cancel);
+    }
+    action
+}
+
+fn to_img(pos: Pos2, rect: Rect, base: &RgbaImage) -> [f32; 2] {
+    [
+        (pos.x - rect.min.x) / rect.width() * base.width() as f32,
+        (pos.y - rect.min.y) / rect.height() * base.height() as f32,
+    ]
+}
+
+fn to_screen(p: [f32; 2], rect: Rect, base: &RgbaImage) -> Pos2 {
+    Pos2::new(
+        rect.min.x + p[0] / base.width() as f32 * rect.width(),
+        rect.min.y + p[1] / base.height() as f32 * rect.height(),
+    )
+}
+
+fn ui_annotating(ui: &mut egui::Ui, ann: &mut Annotate) -> Option<Action> {
+    let ctx = ui.ctx().clone();
+    let screen = ctx.screen_rect();
+    let mut action = None;
+
+    // Phím tắt
+    let (esc, undo, redo, copy, save) = ctx.input(|i| {
+        (
+            i.key_pressed(egui::Key::Escape),
+            i.modifiers.ctrl && i.key_pressed(egui::Key::Z),
+            i.modifiers.ctrl && i.key_pressed(egui::Key::Y),
+            i.modifiers.ctrl && i.key_pressed(egui::Key::C),
+            i.modifiers.ctrl && i.key_pressed(egui::Key::S),
+        )
+    });
+    if ann.text_input.is_none() {
+        if esc {
+            return Some(Action::Cancel);
+        }
+        if undo {
+            if let Some(a) = ann.annotations.pop() {
+                ann.redo.push(a);
+            }
+        }
+        if redo {
+            if let Some(a) = ann.redo.pop() {
+                ann.annotations.push(a);
+            }
+        }
+        if copy {
+            return Some(Action::Copy);
+        }
+        if save {
+            return Some(Action::Save);
+        }
+    }
+
+    // Vùng hiển thị ảnh
+    let toolbar_h = 46.0;
+    let image_rect = if let Some(rect) = ann.overlay_rect {
+        rect
+    } else {
+        let avail = Rect::from_min_max(screen.min, Pos2::new(screen.max.x, screen.max.y - toolbar_h));
+        let scale = (avail.width() / ann.base.width() as f32)
+            .min(avail.height() / ann.base.height() as f32)
+            .min(1.0);
+        let size = Vec2::new(ann.base.width() as f32 * scale, ann.base.height() as f32 * scale);
+        Rect::from_center_size(avail.center(), size)
+    };
+
+    let painter = ui.painter_at(screen);
+    if let Some((_, frozen_tex)) = &ann.frozen {
+        painter.image(frozen_tex.id(), screen, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        painter.rect_filled(screen, 0.0, Color32::from_black_alpha(110));
+    } else {
+        painter.rect_filled(screen, 0.0, Color32::from_gray(32));
+    }
+    painter.image(ann.texture.id(), image_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+    painter.rect_stroke(image_rect, 0.0, Stroke::new(1.5_f32, Color32::from_rgb(59, 130, 246)));
+
+    for a in ann.annotations.iter().chain(ann.draft.iter()) {
+        draw_annotation(&painter, a, image_rect, &ann.base, &ann.pixel_texture);
+    }
+
+    // Tương tác vẽ trên ảnh
+    let response = ui.allocate_rect(image_rect, Sense::drag());
+    let color = COLORS[ann.color_idx].1;
+    if ann.text_input.is_none() {
+        match ann.tool {
+            Tool::Counter => {
+                if response.clicked() {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        let p = to_img(pos, image_rect, &ann.base);
+                        ann.annotations.push(Annotation::Counter { pos: p, number: ann.counter_next, color });
+                        ann.counter_next += 1;
+                        ann.redo.clear();
+                    }
+                }
+            }
+            Tool::Text => {
+                if response.clicked() {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        ann.text_input = Some((to_img(pos, image_rect, &ann.base), String::new()));
+                    }
+                }
+            }
+            Tool::Move => {
+                if ann.overlay_rect.is_some() {
+                    if response.drag_started() {
+                        if let Some(pos) = response.interact_pointer_pos() {
+                            ann.move_drag = Some((pos, image_rect));
+                        }
+                    }
+                    if response.dragged() {
+                        if let (Some((start, orig)), Some(pos)) = (ann.move_drag, response.interact_pointer_pos()) {
+                            // Di chuyển khung: ghi chú v0.1 — ảnh gốc giữ nguyên, chỉ dời vị trí hiển thị
+                            ann.overlay_rect = Some(orig.translate(pos - start));
+                        }
+                    }
+                    if response.drag_stopped() {
+                        ann.move_drag = None;
+                    }
+                }
+            }
+            _ => {
+                if response.drag_started() {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        let p = to_img(pos, image_rect, &ann.base);
+                        ann.draft = Some(match ann.tool {
+                            Tool::Arrow => Annotation::Arrow { from: p, to: p, color, width: ann.width },
+                            Tool::Rect => Annotation::Rect { a: p, b: p, color, width: ann.width },
+                            Tool::Ellipse => Annotation::Ellipse { a: p, b: p, color, width: ann.width },
+                            Tool::Blur => Annotation::Blur { a: p, b: p },
+                            Tool::Highlighter => Annotation::Stroke {
+                                points: vec![p],
+                                color,
+                                width: ann.width * 4.0,
+                                highlight: true,
+                            },
+                            _ => Annotation::Stroke { points: vec![p], color, width: ann.width, highlight: false },
+                        });
+                    }
+                }
+                if response.dragged() {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        let p = to_img(pos, image_rect, &ann.base);
+                        match &mut ann.draft {
+                            Some(Annotation::Arrow { to, .. }) => *to = p,
+                            Some(Annotation::Rect { b, .. }) => *b = p,
+                            Some(Annotation::Ellipse { b, .. }) => *b = p,
+                            Some(Annotation::Blur { b, .. }) => *b = p,
+                            Some(Annotation::Stroke { points, .. }) => points.push(p),
+                            _ => {}
+                        }
+                    }
+                }
+                if response.drag_stopped() {
+                    if let Some(draft) = ann.draft.take() {
+                        ann.annotations.push(draft);
+                        ann.redo.clear();
+                    }
+                }
+            }
+        }
+    }
+
+    // Ô nhập text nổi
+    if let Some((pos, text)) = &mut ann.text_input {
+        let screen_pos = to_screen(*pos, image_rect, &ann.base);
+        let mut done = false;
+        let mut cancel = false;
+        egui::Area::new(egui::Id::new("text-input"))
+            .fixed_pos(screen_pos)
+            .show(&ctx, |ui| {
+                let edit = ui.text_edit_singleline(text);
+                edit.request_focus();
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    done = true;
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+            });
+        if done || cancel {
+            let (pos, text) = ann.text_input.take().unwrap();
+            if done && !text.trim().is_empty() {
+                ann.annotations.push(Annotation::Text {
+                    pos,
+                    text,
+                    color: COLORS[ann.color_idx].1,
+                    size: 22.0,
+                });
+                ann.redo.clear();
+            }
+        }
+    }
+
+    // Thanh công cụ nổi
+    let toolbar_pos = if ann.overlay_rect.is_some() {
+        let below = Pos2::new(image_rect.min.x, image_rect.max.y + 10.0);
+        if below.y + toolbar_h > screen.max.y {
+            Pos2::new(image_rect.min.x, image_rect.min.y - toolbar_h - 10.0)
+        } else {
+            below
+        }
+    } else {
+        Pos2::new(screen.min.x + 8.0, screen.max.y - toolbar_h + 4.0)
+    };
+    egui::Area::new(egui::Id::new("toolbar"))
+        .fixed_pos(toolbar_pos)
+        .show(&ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let tools = [
+                        (Tool::Move, "✥ Dời"),
+                        (Tool::Arrow, "➜ Mũi tên"),
+                        (Tool::Rect, "▭ Khung"),
+                        (Tool::Ellipse, "◯ Elip"),
+                        (Tool::Pen, "✎ Bút"),
+                        (Tool::Highlighter, "🖍 Dạ quang"),
+                        (Tool::Counter, "① Số"),
+                        (Tool::Text, "T Chữ"),
+                        (Tool::Blur, "▦ Mờ"),
+                    ];
+                    for (tool, label) in tools {
+                        if ui.selectable_label(ann.tool == tool, label).clicked() {
+                            ann.tool = tool;
+                        }
+                    }
+                    ui.separator();
+                    for (i, (name, c)) in COLORS.iter().enumerate() {
+                        let fill = Color32::from_rgba_unmultiplied(c[0], c[1], c[2], 255);
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                        ui.painter().rect_filled(rect, 4.0, fill);
+                        if ann.color_idx == i {
+                            ui.painter().rect_stroke(rect, 4.0, Stroke::new(2.0_f32, Color32::WHITE));
+                        }
+                        if resp.on_hover_text(*name).clicked() {
+                            ann.color_idx = i;
+                        }
+                    }
+                    ui.add(egui::Slider::new(&mut ann.width, 1.0..=10.0).show_value(false));
+                    ui.separator();
+                    if ui.button("↩").on_hover_text("Undo (Ctrl+Z)").clicked() {
+                        if let Some(a) = ann.annotations.pop() {
+                            ann.redo.push(a);
+                        }
+                    }
+                    if ui.button("↪").on_hover_text("Redo (Ctrl+Y)").clicked() {
+                        if let Some(a) = ann.redo.pop() {
+                            ann.annotations.push(a);
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("📋 Copy").clicked() {
+                        action = Some(Action::Copy);
+                    }
+                    if ui.button("💾 Lưu").clicked() {
+                        action = Some(Action::Save);
+                    }
+                    if ui.button("✕ Hủy").clicked() {
+                        action = Some(Action::Cancel);
+                    }
+                });
+                if !ann.status.is_empty() {
+                    ui.label(&ann.status);
+                }
+            });
+        });
+
+    action
+}
+
+fn draw_annotation(
+    painter: &egui::Painter,
+    ann: &Annotation,
+    rect: Rect,
+    base: &RgbaImage,
+    pixel_texture: &TextureHandle,
+) {
+    let scale = rect.width() / base.width() as f32;
+    let col = |c: [u8; 4]| Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
+    match ann {
+        Annotation::Arrow { from, to, color, width } => {
+            let a = to_screen(*from, rect, base);
+            let b = to_screen(*to, rect, base);
+            painter.line_segment([a, b], Stroke::new(width * scale, col(*color)));
+            let angle = (b.y - a.y).atan2(b.x - a.x);
+            let head = (width * 5.0 * scale).max(14.0);
+            let left = Pos2::new(b.x - head * (angle - 0.45).cos(), b.y - head * (angle - 0.45).sin());
+            let right = Pos2::new(b.x - head * (angle + 0.45).cos(), b.y - head * (angle + 0.45).sin());
+            painter.add(egui::Shape::convex_polygon(vec![b, left, right], col(*color), Stroke::NONE));
+        }
+        Annotation::Rect { a, b, color, width } => {
+            let r = Rect::from_two_pos(to_screen(*a, rect, base), to_screen(*b, rect, base));
+            painter.rect_stroke(r, 0.0, Stroke::new(width * scale, col(*color)));
+        }
+        Annotation::Ellipse { a, b, color, width } => {
+            let r = Rect::from_two_pos(to_screen(*a, rect, base), to_screen(*b, rect, base));
+            painter.add(egui::Shape::ellipse_stroke(r.center(), r.size() / 2.0, Stroke::new(width * scale, col(*color))));
+        }
+        Annotation::Stroke { points, color, width, highlight } => {
+            let mut c = col(*color);
+            if *highlight {
+                c = Color32::from_rgba_unmultiplied(color[0], color[1], color[2], 90);
+            }
+            let pts: Vec<Pos2> = points.iter().map(|p| to_screen(*p, rect, base)).collect();
+            if pts.len() >= 2 {
+                painter.add(egui::Shape::line(pts, Stroke::new(width * scale, c)));
+            } else if let Some(p) = pts.first() {
+                painter.circle_filled(*p, width * scale / 2.0, c);
+            }
+        }
+        Annotation::Counter { pos, number, color } => {
+            let p = to_screen(*pos, rect, base);
+            painter.circle_filled(p, 14.0 * scale.max(0.6), col(*color));
+            painter.text(
+                p,
+                egui::Align2::CENTER_CENTER,
+                number.to_string(),
+                egui::FontId::proportional(16.0),
+                Color32::WHITE,
+            );
+        }
+        Annotation::Text { pos, text, color, size } => {
+            let p = to_screen(*pos, rect, base);
+            painter.text(p, egui::Align2::LEFT_TOP, text, egui::FontId::proportional(size * scale.max(0.6)), col(*color));
+        }
+        Annotation::Blur { a, b } => {
+            let r = Rect::from_two_pos(to_screen(*a, rect, base), to_screen(*b, rect, base));
+            let uv = Rect::from_min_max(
+                Pos2::new(a[0].min(b[0]) / base.width() as f32, a[1].min(b[1]) / base.height() as f32),
+                Pos2::new(a[0].max(b[0]) / base.width() as f32, a[1].max(b[1]) / base.height() as f32),
+            );
+            painter.image(pixel_texture.id(), r, uv, Color32::WHITE);
+            painter.rect_stroke(r, 0.0, Stroke::new(1.0_f32, Color32::from_gray(160)));
+        }
+    }
+}
