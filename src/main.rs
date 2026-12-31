@@ -7,6 +7,7 @@ mod config;
 mod editor;
 mod fonts;
 mod hotkey;
+mod icon;
 mod tray;
 mod uploader;
 
@@ -76,6 +77,7 @@ fn main() -> eframe::Result<()> {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_title("VNSnap — Cài đặt")
+            .with_icon(icon::egui_icon())
             .with_inner_size([680.0, 720.0])
             .with_min_inner_size([560.0, 520.0])
             // Hiện cửa sổ khi mở để người dùng biết app đang chạy;
