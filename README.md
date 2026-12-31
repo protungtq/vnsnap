@@ -17,6 +17,11 @@ Copyright TungTQ — https://so1.asia — Giấy phép MIT.
 - `Ctrl+U` hoặc nút Upload: tải ảnh đã gộp annotation lên ImgBB / Freeimage /
   Postimages (chọn host mặc định trong Cài đặt), xong link tự copy vào clipboard.
 - Menu tray: chụp vùng/cửa sổ/toàn màn hình, Cài đặt, Thoát.
+  Nhấp đúp icon tray mở Cài đặt. Chỉ một bản VSnap chạy tại một thời điểm:
+  mở thêm bản mới sẽ hiện cửa sổ của bản đang chạy ở tray.
+- Phím tắt đổi được trong Cài đặt (mục Phím tắt: bấm "Bấm phím…" rồi nhấn
+  tổ hợp phím, hoặc gõ dạng `Ctrl+Shift+A`), lưu là dùng ngay không cần
+  mở lại app. Menu tray tự cập nhật nhãn phím tắt mới.
 - Cài đặt: thư mục lưu, PNG/JPG + chất lượng JPG, host upload mặc định,
   API key ImgBB/Freeimage/Postimages (ô nhập ẩn ký tự, có nút hiện key),
   lịch sử upload (copy link / mở / xóa từng mục hoặc xóa hết).
@@ -24,7 +29,7 @@ Copyright TungTQ — https://so1.asia — Giấy phép MIT.
   `%APPDATA%/VSnap/history.json`. API key chỉ lưu trên máy của bạn,
   chỉ gửi tới host tương ứng khi upload.
 
-Chưa có: tùy chỉnh phím tắt. Linux/macOS: v0.3.
+Linux/macOS: v0.3.
 
 ## Build
 

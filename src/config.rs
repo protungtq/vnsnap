@@ -17,6 +17,18 @@ fn default_upload_host() -> String {
     "imgbb".to_owned()
 }
 
+fn default_hotkey_region() -> String {
+    "Ctrl+Shift+A".to_owned()
+}
+
+fn default_hotkey_window() -> String {
+    "Ctrl+Shift+W".to_owned()
+}
+
+fn default_hotkey_fullscreen() -> String {
+    "Ctrl+Shift+F".to_owned()
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_save_dir")]
@@ -35,6 +47,13 @@ pub struct Config {
     pub freeimage_key: String,
     #[serde(default)]
     pub postimages_key: String,
+    /// Phím tắt chụp, dạng "Ctrl+Shift+A" (đổi trong Cài đặt).
+    #[serde(default = "default_hotkey_region")]
+    pub hotkey_region: String,
+    #[serde(default = "default_hotkey_window")]
+    pub hotkey_window: String,
+    #[serde(default = "default_hotkey_fullscreen")]
+    pub hotkey_fullscreen: String,
 }
 
 impl Default for Config {
@@ -47,6 +66,9 @@ impl Default for Config {
             imgbb_key: String::new(),
             freeimage_key: String::new(),
             postimages_key: String::new(),
+            hotkey_region: default_hotkey_region(),
+            hotkey_window: default_hotkey_window(),
+            hotkey_fullscreen: default_hotkey_fullscreen(),
         }
     }
 }
@@ -57,6 +79,14 @@ fn config_path() -> Option<PathBuf> {
 }
 
 impl Config {
+    pub fn hotkey_specs(&self) -> [String; 3] {
+        [
+            self.hotkey_region.clone(),
+            self.hotkey_window.clone(),
+            self.hotkey_fullscreen.clone(),
+        ]
+    }
+
     pub fn key_for(&self, host: crate::uploader::Host) -> &str {
         match host {
             crate::uploader::Host::Imgbb => &self.imgbb_key,

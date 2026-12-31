@@ -3,6 +3,9 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 pub struct Tray {
     pub _icon: TrayIcon,
+    region_item: MenuItem,
+    window_item: MenuItem,
+    fullscreen_item: MenuItem,
     pub region_id: MenuId,
     pub window_id: MenuId,
     pub fullscreen_id: MenuId,
@@ -58,6 +61,7 @@ pub fn build_tray(labels: &(String, String, String)) -> Result<Tray, String> {
         settings.id().clone(),
         quit.id().clone(),
     );
+    let items = (region, window, fullscreen);
     let icon = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip(format!("VSnap — {} chụp vùng", labels.0))
@@ -66,10 +70,28 @@ pub fn build_tray(labels: &(String, String, String)) -> Result<Tray, String> {
         .map_err(|e| e.to_string())?;
     Ok(Tray {
         _icon: icon,
+        region_item: items.0,
+        window_item: items.1,
+        fullscreen_item: items.2,
         region_id: ids.0,
         window_id: ids.1,
         fullscreen_id: ids.2,
         settings_id: ids.3,
         quit_id: ids.4,
     })
+}
+
+impl Tray {
+    /// Cập nhật nhãn phím tắt trên menu tray sau khi người dùng đổi phím.
+    pub fn update_labels(&self, labels: &(String, String, String)) {
+        self.region_item
+            .set_text(format!("Chụp vùng  ({})", labels.0));
+        self.window_item
+            .set_text(format!("Chụp cửa sổ  ({})", labels.1));
+        self.fullscreen_item
+            .set_text(format!("Chụp toàn màn hình  ({})", labels.2));
+        let _ = self
+            ._icon
+            .set_tooltip(Some(format!("VSnap — {} chụp vùng", labels.0)));
+    }
 }

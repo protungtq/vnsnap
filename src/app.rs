@@ -8,7 +8,20 @@ use crate::uploader::{self, HistoryEntry, Host, UploadResult};
 use egui::{Color32, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2, ViewportCommand};
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use image::RgbaImage;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+
+/// HWND thật của cửa sổ chính, main.rs lấy từ raw-window-handle lúc khởi tạo.
+/// Thread tray/hotkey dùng handle này để ẩn/hiện cửa sổ; tìm theo tiêu đề
+/// ("VSnap") không thấy vì tiêu đề thật là "VSnap — Cài đặt" — đó là lý do
+/// bản cũ ẩn xuống tray rồi bấm menu/phím tắt không hiện lại được.
+static WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub fn set_window_hwnd(hwnd: isize) {
+    WINDOW_HWND.store(hwnd, Ordering::SeqCst);
+    crate::log_line(&format!("window hwnd = {hwnd}"));
+}
 use std::time::{Duration, Instant};
 use tray_icon::menu::MenuEvent;
 
@@ -65,8 +78,13 @@ enum Command {
 pub struct VSnapApp {
     config: Config,
     state: State,
-    _tray: Option<Tray>,
-    _hotkeys: Option<Hotkeys>,
+    tray: Option<Tray>,
+    hotkeys: Option<Hotkeys>,
+    /// Id phím tắt đang dùng, chia sẻ với thread tray/hotkey để khi đổi
+    /// phím tắt trong Cài đặt thread nhận đúng id mới ngay.
+    hotkey_ids: Arc<Mutex<(u32, u32, u32)>>,
+    /// Ô phím tắt đang chờ người dùng bấm tổ hợp phím (0/1/2).
+    capturing_hotkey: Option<usize>,
     init_error: String,
     hotkey_labels: (String, String, String),
     hotkey_warnings: Vec<String>,
@@ -81,8 +99,9 @@ pub struct VSnapApp {
 
 impl VSnapApp {
     pub fn new(ctx: egui::Context) -> Self {
+        let config = Config::load();
         let mut errors = Vec::new();
-        let hotkeys = match hotkey::register_hotkeys() {
+        let hotkeys = match hotkey::register_hotkeys(&config.hotkey_specs()) {
             Ok(h) => Some(h),
             Err(e) => {
                 errors.push(format!("Không khởi tạo được phím tắt: {e}"));
@@ -100,9 +119,9 @@ impl VSnapApp {
             })
             .unwrap_or_else(|| {
                 (
-                    "Ctrl+Shift+A".into(),
-                    "Ctrl+Shift+W".into(),
-                    "Ctrl+Shift+F".into(),
+                    config.hotkey_region.clone(),
+                    config.hotkey_window.clone(),
+                    config.hotkey_fullscreen.clone(),
                 )
             });
         let hotkey_warnings = hotkeys
@@ -122,13 +141,18 @@ impl VSnapApp {
             crate::log_line(&format!("init errors: {}", errors.join("; ")));
         }
         let (command_tx, commands) = channel::<Command>();
-        spawn_event_thread(&tray, &hotkeys, command_tx.clone(), ctx.clone());
+        let hotkey_ids = Arc::new(Mutex::new(
+            hotkeys.as_ref().map(|h| h.ids()).unwrap_or((0, 0, 0)),
+        ));
+        spawn_event_thread(&tray, hotkey_ids.clone(), command_tx.clone(), ctx.clone());
         Self {
-            config: Config::load(),
+            config,
             // Mở app là hiện cửa sổ Cài đặt/hướng dẫn, không ẩn im lặng.
             state: State::Settings,
-            _tray: tray,
-            _hotkeys: hotkeys,
+            tray,
+            hotkeys,
+            hotkey_ids,
+            capturing_hotkey: None,
             init_error: errors.join("; "),
             hotkey_labels,
             hotkey_warnings,
@@ -147,6 +171,61 @@ impl VSnapApp {
         let tx = self.command_tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || run_capture(mode, tx, ctx));
+    }
+
+    /// Lưu cài đặt + áp phím tắt mới ngay (không cần mở lại app).
+    fn save_settings(&mut self, ctx: &egui::Context) {
+        // Chuẩn hóa + kiểm tra trùng phím trước khi lưu.
+        let specs = self.config.hotkey_specs();
+        let mut labels = Vec::new();
+        for (spec, name) in specs.iter().zip(["chụp vùng", "chụp cửa sổ", "chụp toàn màn hình"]) {
+            match hotkey::parse_hotkey(spec) {
+                Ok((_, _, label)) => labels.push(label),
+                Err(e) => {
+                    self.settings_status = format!("Phím tắt {name} chưa đúng: {e}");
+                    return;
+                }
+            }
+        }
+        if labels[0] == labels[1] || labels[0] == labels[2] || labels[1] == labels[2] {
+            self.settings_status =
+                "Ba phím tắt đang trùng nhau, hãy đổi cho khác nhau rồi lưu lại".into();
+            return;
+        }
+        self.config.hotkey_region = labels[0].clone();
+        self.config.hotkey_window = labels[1].clone();
+        self.config.hotkey_fullscreen = labels[2].clone();
+        if let Err(e) = self.config.save() {
+            self.settings_status = format!("Lưu cài đặt lỗi: {e}");
+            return;
+        }
+        // Đăng ký lại phím tắt theo cấu hình mới.
+        let specs = self.config.hotkey_specs();
+        match &mut self.hotkeys {
+            Some(hotkeys) => hotkeys.replace(&specs),
+            None => match hotkey::register_hotkeys(&specs) {
+                Ok(h) => self.hotkeys = Some(h),
+                Err(e) => {
+                    self.init_error = format!("Không khởi tạo được phím tắt: {e}");
+                }
+            },
+        }
+        if let Some(hotkeys) = &self.hotkeys {
+            self.hotkey_labels = hotkeys.labels();
+            self.hotkey_warnings = hotkeys.warnings.clone();
+            if let Ok(mut ids) = self.hotkey_ids.lock() {
+                *ids = hotkeys.ids();
+            }
+            if let Some(tray) = &self.tray {
+                tray.update_labels(&self.hotkey_labels);
+            }
+            crate::log_line(&format!(
+                "hotkeys updated: {} / {} / {}",
+                self.hotkey_labels.0, self.hotkey_labels.1, self.hotkey_labels.2
+            ));
+        }
+        self.settings_status = "Đã lưu cài đặt".into();
+        self.hide(ctx);
     }
 
     fn do_capture(&mut self, ctx: &egui::Context, mode: CaptureMode, result: Result<RgbaImage, String>) {
@@ -196,6 +275,7 @@ impl VSnapApp {
         ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1100.0, 760.0)));
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    set_window_visible(true);
         ctx.send_viewport_cmd(ViewportCommand::Focus);
     }
 
@@ -210,12 +290,18 @@ impl VSnapApp {
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(540.0, 92.0)));
         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(24.0, 24.0)));
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    set_window_visible(true);
     }
 
     fn hide(&mut self, ctx: &egui::Context) {
         self.state = State::Idle;
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
-        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        // Ẩn bằng Win32 ShowWindow(SW_HIDE) thay vì ViewportCommand::Visible(false):
+        // winit vẫn coi cửa sổ đang hiện nên vòng lặp sự kiện/update() vẫn chạy,
+        // thread tray/hotkey hiện lại bằng chính HWND đã lưu là ăn ngay.
+        // Ẩn qua egui khiến cửa sổ mất hẳn khỏi vòng lặp, bấm tray/phím tắt
+        // không còn ai xử lý lệnh hiện lại.
+        set_window_visible(false);
     }
 
     fn drain_commands(&mut self, ctx: &egui::Context) {
@@ -247,11 +333,13 @@ impl VSnapApp {
                 },
                 Command::ShowSettings => {
                     self.state = State::Settings;
+                    set_window_visible(true);
                     ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
                     ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
                     ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
                     ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(680.0, 720.0)));
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    set_window_visible(true);
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
             }
@@ -273,6 +361,7 @@ fn show_overlay(ctx: &egui::Context) {
     ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
     ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+    set_window_visible(true);
     ctx.send_viewport_cmd(ViewportCommand::Focus);
 }
 
@@ -304,7 +393,7 @@ impl eframe::App for VSnapApp {
                         ui_selecting(ui, frozen, texture, drag_start, selection)
                     }
                     State::Annotating(ann) => ui_annotating(ui, ann),
-                    State::Settings => ui_settings(ui, &mut self.config, &mut self.history, &mut self.show_keys, &mut self.settings_status, &self.init_error, &self.hotkey_labels, &self.hotkey_warnings),
+                    State::Settings => ui_settings(ui, &mut self.config, &mut self.history, &mut self.show_keys, &mut self.settings_status, &self.init_error, &self.hotkey_labels, &self.hotkey_warnings, &mut self.capturing_hotkey),
                     State::Toast { message, .. } => {
                         ui.centered_and_justified(|ui| {
                             ui.label(egui::RichText::new(message.clone()).size(15.0));
@@ -329,6 +418,7 @@ impl eframe::App for VSnapApp {
 
 enum Action {
     StartCapture(CaptureMode),
+    SaveSettings,
     Cancel,
     ConfirmSelection(Rect),
     Copy,
@@ -341,6 +431,7 @@ impl VSnapApp {
     fn handle_action(&mut self, ctx: &egui::Context, action: Action) {
         match action {
             Action::StartCapture(mode) => self.start_capture(ctx, mode),
+            Action::SaveSettings => self.save_settings(ctx),
             Action::Cancel | Action::CloseSettings => self.hide(ctx),
             Action::ConfirmSelection(rect) => {
                 let old = std::mem::replace(&mut self.state, State::Idle);
@@ -456,6 +547,92 @@ fn save_image(config: &Config, img: &RgbaImage) -> Result<std::path::PathBuf, St
     }
 }
 
+/// Tổ hợp phím người dùng vừa bấm trong Cài đặt -> chuỗi "Ctrl+Shift+A".
+fn combo_from_egui(key: egui::Key, modifiers: egui::Modifiers) -> Option<String> {
+    let name = match key {
+        egui::Key::A => "A",
+        egui::Key::B => "B",
+        egui::Key::C => "C",
+        egui::Key::D => "D",
+        egui::Key::E => "E",
+        egui::Key::F => "F",
+        egui::Key::G => "G",
+        egui::Key::H => "H",
+        egui::Key::I => "I",
+        egui::Key::J => "J",
+        egui::Key::K => "K",
+        egui::Key::L => "L",
+        egui::Key::M => "M",
+        egui::Key::N => "N",
+        egui::Key::O => "O",
+        egui::Key::P => "P",
+        egui::Key::Q => "Q",
+        egui::Key::R => "R",
+        egui::Key::S => "S",
+        egui::Key::T => "T",
+        egui::Key::U => "U",
+        egui::Key::V => "V",
+        egui::Key::W => "W",
+        egui::Key::X => "X",
+        egui::Key::Y => "Y",
+        egui::Key::Z => "Z",
+        egui::Key::Num0 => "0",
+        egui::Key::Num1 => "1",
+        egui::Key::Num2 => "2",
+        egui::Key::Num3 => "3",
+        egui::Key::Num4 => "4",
+        egui::Key::Num5 => "5",
+        egui::Key::Num6 => "6",
+        egui::Key::Num7 => "7",
+        egui::Key::Num8 => "8",
+        egui::Key::Num9 => "9",
+        egui::Key::F1 => "F1",
+        egui::Key::F2 => "F2",
+        egui::Key::F3 => "F3",
+        egui::Key::F4 => "F4",
+        egui::Key::F5 => "F5",
+        egui::Key::F6 => "F6",
+        egui::Key::F7 => "F7",
+        egui::Key::F8 => "F8",
+        egui::Key::F9 => "F9",
+        egui::Key::F10 => "F10",
+        egui::Key::F11 => "F11",
+        egui::Key::F12 => "F12",
+        egui::Key::Space => "Space",
+        egui::Key::Tab => "Tab",
+        egui::Key::Enter => "Enter",
+        egui::Key::Home => "Home",
+        egui::Key::End => "End",
+        egui::Key::PageUp => "PageUp",
+        egui::Key::PageDown => "PageDown",
+        egui::Key::Insert => "Insert",
+        egui::Key::Delete => "Delete",
+        egui::Key::ArrowLeft => "Left",
+        egui::Key::ArrowRight => "Right",
+        egui::Key::ArrowUp => "Up",
+        egui::Key::ArrowDown => "Down",
+        _ => return None,
+    };
+    let mut parts = Vec::new();
+    if modifiers.ctrl {
+        parts.push("Ctrl");
+    }
+    if modifiers.alt {
+        parts.push("Alt");
+    }
+    if modifiers.shift {
+        parts.push("Shift");
+    }
+    let standalone_ok = name.starts_with('F')
+        && name.len() > 1
+        && name[1..].chars().all(|c| c.is_ascii_digit());
+    if parts.is_empty() && !standalone_ok {
+        return None;
+    }
+    parts.push(name);
+    Some(parts.join("+"))
+}
+
 fn ui_settings(
     ui: &mut egui::Ui,
     config: &mut Config,
@@ -465,7 +642,40 @@ fn ui_settings(
     init_error: &str,
     hotkey_labels: &(String, String, String),
     hotkey_warnings: &[String],
+    capturing_hotkey: &mut Option<usize>,
 ) -> Option<Action> {
+    // Đang chờ bấm tổ hợp phím cho ô phím tắt: bắt phím ngay tại đây.
+    if let Some(idx) = *capturing_hotkey {
+        let pressed: Vec<(egui::Key, egui::Modifiers)> = ui.ctx().input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => Some((*key, *modifiers)),
+                    _ => None,
+                })
+                .collect()
+        });
+        for (key, modifiers) in pressed {
+            if key == egui::Key::Escape {
+                *capturing_hotkey = None;
+                break;
+            }
+            if let Some(combo) = combo_from_egui(key, modifiers) {
+                match idx {
+                    0 => config.hotkey_region = combo,
+                    1 => config.hotkey_window = combo,
+                    _ => config.hotkey_fullscreen = combo,
+                }
+                *capturing_hotkey = None;
+                break;
+            }
+        }
+    }
     let mut action = None;
     // Tông navy/cyan khớp thanh công cụ chụp vùng.
     let bg = Color32::from_rgb(15, 23, 42);
@@ -584,6 +794,81 @@ fn ui_settings(
                     }
                 });
         }
+
+        ui.add_space(12.0);
+        // Thẻ phím tắt
+        egui::Frame::none()
+            .fill(card)
+            .stroke(Stroke::new(1.0_f32, card_stroke))
+            .rounding(14.0)
+            .inner_margin(16.0)
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Phím tắt")
+                        .size(16.0)
+                        .strong()
+                        .color(text),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Bấm \u{201c}Bấm phím\u{2026}\u{201d} rồi nhấn tổ hợp phím muốn dùng, hoặc gõ trực tiếp dạng Ctrl+Shift+A. Bấm Lưu cài đặt là phím mới dùng được ngay, không cần mở lại VSnap.",
+                    )
+                    .size(13.0)
+                    .color(muted),
+                );
+                ui.add_space(8.0);
+                let rows: [(&str, &mut String); 3] = [
+                    ("Chụp vùng", &mut config.hotkey_region),
+                    ("Chụp cửa sổ", &mut config.hotkey_window),
+                    ("Chụp toàn màn hình", &mut config.hotkey_fullscreen),
+                ];
+                for (idx, (name, value)) in rows.into_iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            Vec2::new(150.0, 36.0),
+                            egui::Label::new(
+                                egui::RichText::new(name).size(14.0).color(text),
+                            ),
+                        );
+                        let avail = ui.available_width();
+                        ui.add(
+                            egui::TextEdit::singleline(value)
+                                .desired_width((avail - 150.0).max(110.0))
+                                .margin(Vec2::new(10.0, 8.0)),
+                        );
+                        let capturing = *capturing_hotkey == Some(idx);
+                        let btn = egui::Button::new(
+                            egui::RichText::new(if capturing {
+                                "Đang chờ phím…"
+                            } else {
+                                "Bấm phím…"
+                            })
+                            .size(13.5)
+                            .color(Color32::WHITE),
+                        )
+                        .fill(if capturing {
+                            Color32::from_rgb(217, 119, 6)
+                        } else {
+                            Color32::from_rgb(51, 65, 85)
+                        })
+                        .rounding(8.0)
+                        .min_size(Vec2::new(138.0, 36.0));
+                        if ui.add(btn).clicked() {
+                            *capturing_hotkey = if capturing { None } else { Some(idx) };
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Đang dùng: {} chụp vùng · {} chụp cửa sổ · {} toàn màn hình",
+                        hotkey_labels.0, hotkey_labels.1, hotkey_labels.2
+                    ))
+                    .size(12.5)
+                    .color(muted),
+                );
+            });
 
         ui.add_space(12.0);
         // Thẻ lưu ảnh
@@ -789,10 +1074,7 @@ fn ui_settings(
             .rounding(10.0)
             .min_size(Vec2::new(150.0, 42.0));
             if ui.add(save).clicked() {
-                match config.save() {
-                    Ok(()) => action = Some(Action::CloseSettings),
-                    Err(e) => *settings_status = format!("Lưu cài đặt lỗi: {e}"),
-                }
+                action = Some(Action::SaveSettings);
             }
             let close = egui::Button::new(
                 egui::RichText::new("Đóng").size(15.0).color(text),
@@ -1452,26 +1734,38 @@ fn draw_annotation(
     }
 }
 
-/// Ẩn/hiện cửa sổ VSnap bằng Win32 trực tiếp — dùng được cả khi
-/// eframe không còn gọi update() vì cửa sổ đang ẩn.
+/// Ẩn/hiện cửa sổ VSnap bằng Win32 trực tiếp trên HWND thật đã lưu —
+/// dùng được cả khi cửa sổ đang ẩn xuống tray. Không tìm theo tiêu đề:
+/// tiêu đề thật là "VSnap — Cài đặt", tìm "VSnap" không bao giờ thấy
+/// (lỗi khiến bản cũ bấm menu tray/phím tắt không hiện lại được).
 #[cfg(windows)]
 fn set_window_visible(visible: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
+        FindWindowW, IsWindow, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
     };
-    let title: Vec<u16> = "VSnap\0".encode_utf16().collect();
     unsafe {
-        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-        if !hwnd.is_null() {
-            if visible {
-                ShowWindow(hwnd, SW_RESTORE);
-                ShowWindow(hwnd, SW_SHOW);
-                SetForegroundWindow(hwnd);
-            } else {
-                ShowWindow(hwnd, SW_HIDE);
+        let mut hwnd = WINDOW_HWND.load(Ordering::SeqCst) as windows_sys::Win32::Foundation::HWND;
+        if hwnd.is_null() || IsWindow(hwnd) == 0 {
+            // Dự phòng: tìm theo tiêu đề đầy đủ.
+            for title in ["VSnap — Cài đặt", "VSnap"] {
+                let wide: Vec<u16> = format!("{title}\0").encode_utf16().collect();
+                hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+                if !hwnd.is_null() {
+                    WINDOW_HWND.store(hwnd as isize, Ordering::SeqCst);
+                    break;
+                }
             }
-        } else {
+        }
+        if hwnd.is_null() {
             crate::log_line("set_window_visible: khong tim thay cua so VSnap");
+            return;
+        }
+        if visible {
+            ShowWindow(hwnd, SW_RESTORE);
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+        } else {
+            ShowWindow(hwnd, SW_HIDE);
         }
     }
 }
@@ -1495,7 +1789,7 @@ fn run_capture(mode: CaptureMode, tx: Sender<Command>, ctx: egui::Context) {
 
 fn spawn_event_thread(
     tray: &Option<Tray>,
-    hotkeys: &Option<Hotkeys>,
+    hotkey_ids: Arc<Mutex<(u32, u32, u32)>>,
     tx: Sender<Command>,
     ctx: egui::Context,
 ) {
@@ -1508,9 +1802,6 @@ fn spawn_event_thread(
             t.quit_id.clone(),
         )
     });
-    let hotkey_ids = hotkeys
-        .as_ref()
-        .map(|h| (h.region_id, h.window_id, h.fullscreen_id));
     std::thread::spawn(move || loop {
         let mut acted = false;
         while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
@@ -1518,20 +1809,22 @@ fn spawn_event_thread(
             if event.state != HotKeyState::Pressed {
                 continue;
             }
-            if let Some((region, window, fullscreen)) = hotkey_ids {
-                let mode = if event.id == region {
-                    Some(CaptureMode::Region)
-                } else if event.id == window {
-                    Some(CaptureMode::Window)
-                } else if event.id == fullscreen {
-                    Some(CaptureMode::Fullscreen)
-                } else {
-                    None
-                };
-                if let Some(mode) = mode {
-                    crate::log_line(&format!("hotkey {mode:?}"));
-                    run_capture(mode, tx.clone(), ctx.clone());
-                }
+            // Đọc id hiện hành mỗi lần bấm để phím tắt đổi trong Cài đặt
+            // có hiệu lực ngay, không cần mở lại app.
+            let (region, window, fullscreen) =
+                hotkey_ids.lock().map(|ids| *ids).unwrap_or((0, 0, 0));
+            let mode = if region != 0 && event.id == region {
+                Some(CaptureMode::Region)
+            } else if window != 0 && event.id == window {
+                Some(CaptureMode::Window)
+            } else if fullscreen != 0 && event.id == fullscreen {
+                Some(CaptureMode::Fullscreen)
+            } else {
+                None
+            };
+            if let Some(mode) = mode {
+                crate::log_line(&format!("hotkey {mode:?}"));
+                run_capture(mode, tx.clone(), ctx.clone());
             }
         }
         while let Ok(event) = MenuEvent::receiver().try_recv() {
@@ -1555,6 +1848,16 @@ fn spawn_event_thread(
                     crate::log_line("tray quit");
                     std::process::exit(0);
                 }
+            }
+        }
+        // Nhấp đúp icon tray mở Cài đặt.
+        while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
+            acted = true;
+            if matches!(event, tray_icon::TrayIconEvent::DoubleClick { .. }) {
+                crate::log_line("tray double click settings");
+                let _ = tx.send(Command::ShowSettings);
+                set_window_visible(true);
+                ctx.request_repaint();
             }
         }
         if !acted {

@@ -22,11 +22,52 @@ pub fn log_line(msg: &str) {
     }
 }
 
+/// Chỉ cho một bản VSnap chạy: bản cũ còn ở tray giữ phím tắt và icon tray,
+/// mở thêm bản mới sẽ có hai icon, phím tắt của bản mới bị trùng và bấm
+/// menu/phím tắt trông như không phản ứng. Nếu đã có bản đang chạy thì
+/// hiện cửa sổ Cài đặt của bản đó lên rồi thoát bản mới.
+#[cfg(windows)]
+fn already_running() -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+    let name: Vec<u16> = "VSnapSingleInstanceMutex\0".encode_utf16().collect();
+    unsafe {
+        let mutex = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if mutex.is_null() || GetLastError() != ERROR_ALREADY_EXISTS {
+            return false;
+        }
+        // Hiện cửa sổ của bản đang chạy (tiêu đề đầy đủ của cửa sổ VSnap).
+        for title in ["VSnap — Cài đặt", "VSnap"] {
+            let wide: Vec<u16> = format!("{title}\0").encode_utf16().collect();
+            let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+            if !hwnd.is_null() {
+                ShowWindow(hwnd, SW_RESTORE);
+                ShowWindow(hwnd, SW_SHOW);
+                SetForegroundWindow(hwnd);
+                break;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(not(windows))]
+fn already_running() -> bool {
+    false
+}
+
 fn main() -> eframe::Result<()> {
     std::panic::set_hook(Box::new(|info| {
         log_line(&format!("PANIC: {info}"));
     }));
     log_line("VSnap starting");
+    if already_running() {
+        log_line("VSnap da chay o tray, hien cua so ban cu va thoat ban moi");
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         // wgpu (DirectX/Vulkan) thay OpenGL: một số máy Windows render
         // bằng glow/OpenGL ra màn hình đen hoàn toàn.
@@ -44,6 +85,20 @@ fn main() -> eframe::Result<()> {
         "VSnap",
         options,
         Box::new(|cc| {
+            // Lưu HWND thật của cửa sổ để ẩn/hiện từ thread tray/hotkey.
+            // Tuyệt đối không tìm cửa sổ theo tiêu đề: tiêu đề là
+            // "VSnap — Cài đặt" chứ không phải "VSnap" nên FindWindowW
+            // theo tên ngắn không bao giờ thấy, cửa sổ ẩn xuống tray
+            // rồi không hiện lại được nữa.
+            #[cfg(windows)]
+            {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                if let Ok(handle) = cc.window_handle() {
+                    if let RawWindowHandle::Win32(win) = handle.as_raw() {
+                        app::set_window_hwnd(win.hwnd.get());
+                    }
+                }
+            }
             // Font hệ thống (Segoe UI trên Windows) để đủ dấu tiếng Việt.
             fonts::install(&cc.egui_ctx);
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
